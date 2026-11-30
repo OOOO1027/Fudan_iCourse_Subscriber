@@ -48,9 +48,14 @@ from src.runtime import config
 # of 2026-11-18 was given up after three failures that were bugs here.
 VERSION = 2
 MAX_ATTEMPTS = 3     # failed captures of one lecture before it is left alone
+MAX_REWRITES_PER_RUN = 8  # text-only rewrites from already-stored board notes
 INTERVAL = 5.0       # seconds between sampled frames
 STALL = 180          # seconds without a new frame before a stream counts as stuck
 RECORD_HEADING = "### 板书记录"
+
+
+def is_lite_model(model: str | None) -> bool:
+    return bool(model) and "lite" in str(model).lower()
 
 GUIDE = (
     "【板书说明】材料末尾的【板书识读】是老师课上手写在黑板上的内容：程序从回放画面中逐块提取，"
@@ -480,7 +485,8 @@ class BoardStage:
         if summarizer is None:
             return
         if self.backfill_per_run <= 0 and not any(
-                e.get("version") == VERSION and self._owed(e) for e in self.store.lectures.values()):
+                e.get("version") == VERSION and (self._owed(e) or e.get("status") == "ok")
+                for e in self.store.lectures.values()):
             return
         try:
             self._backfill(client, db, summarizer, check_session)
@@ -492,13 +498,14 @@ class BoardStage:
         from src.ai import bucketer
         from src.pipeline.lecture_selection import has_usable_summary
 
-        handled = older = 0
+        handled = older = redone = 0
+        capture_limit = max(1, self.backfill_per_run)
         for course_id in self.course_ids:
             if check_session:
                 check_session(client)
             detail = client.get_course_detail(course_id)
             for lecture in sorted(detail["lectures"], key=lambda l: str(l.get("date", "")), reverse=True):
-                if handled >= max(1, self.backfill_per_run):
+                if handled >= capture_limit and redone >= MAX_REWRITES_PER_RUN:
                     return
                 sub_id = str(lecture["sub_id"])
                 row = db.get_lecture(sub_id)
@@ -507,10 +514,22 @@ class BoardStage:
                 entry = self._usable(sub_id)
                 if entry is None and older >= self.backfill_per_run:
                     continue                  # from before boards were on: only when asked for
-                redo = bool(entry and entry.get("in_summary") and repeats(row["summary"]))
+                dup_redo = bool(entry and entry.get("in_summary") and repeats(row["summary"]))
+                lite_redo = bool(
+                    entry
+                    and entry.get("status") == "ok"
+                    and entry.get("in_summary")
+                    and is_lite_model(row.get("summary_model"))
+                )
+                redo = dup_redo or lite_redo
                 if entry is not None and not self._owed(entry) and not redo:
                     continue
                 if redo and entry.get("rewrites", 0) >= MAX_ATTEMPTS:
+                    continue
+                if redo:
+                    if redone >= MAX_REWRITES_PER_RUN:
+                        continue
+                elif handled >= capture_limit:
                     continue
                 if self.reader_down or time.monotonic() - self.started > self.deadline_s:
                     return
@@ -518,7 +537,10 @@ class BoardStage:
                 if check_session:
                     check_session(client)
                 self.log(f"[Boards] Backfill: {lecture.get('sub_title', sub_id)}")
-                handled += 1
+                if redo:
+                    redone += 1
+                else:
+                    handled += 1
                 notes = self.notes_for(client, course_id, sub_id, detail["title"], row["transcript"])
                 if notes is None:
                     continue
@@ -548,9 +570,16 @@ class BoardStage:
                                            "rewrites": entry.get("rewrites", 0) + 1})
                         self.store.save()
                         continue
+                    if lite_redo and is_lite_model(model):
+                        self.log(f"    [Boards] {sub_id}: rewrite still used lite model ({model}); skipping.")
+                        continue
                     db.update_summary(sub_id, summary_with_boards(summary, notes), model)
-                    self.log(f"    [Boards] {sub_id}: summary rewritten with {len(notes)} board(s) by {model}"
-                             f"{' (it had covered the lecture twice)' if redo else ''}.")
+                    reason = (
+                        " (it had covered the lecture twice)" if dup_redo
+                        else " (upgraded from lite model)" if lite_redo
+                        else ""
+                    )
+                    self.log(f"    [Boards] {sub_id}: summary rewritten with {len(notes)} board(s) by {model}{reason}.")
                     if redo:
                         self._set(sub_id, {**entry, "in_summary": False})
                         self.store.save()

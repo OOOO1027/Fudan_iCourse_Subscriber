@@ -1,7 +1,9 @@
 import os
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 if "openai" not in sys.modules:
@@ -19,6 +21,7 @@ if "openai" not in sys.modules:
 
 from src.ai import summarizer as summarizer_mod
 from src.ai.summarizer import InvalidSummaryError, Summarizer
+from src.data.database import Database
 from src.runtime import config
 
 
@@ -147,6 +150,37 @@ class SummarizerRetryTests(unittest.TestCase):
         self.assertEqual(model_used, "deepseek/deepseek-v4-pro")
         self.assertEqual(len(calls), 2)
         mock_sleep.assert_called_once_with(20)
+
+
+class LiteSummaryQueryTests(unittest.TestCase):
+    def test_get_lite_summary_lectures_filters_to_lite_processed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(str(Path(tmp) / "test.db"))
+            db.upsert_course("40122", "人工智能", "魏忠钰")
+            db.upsert_course("40392", "算法与数据结构（H）", "黄增峰")
+            db.upsert_course("38985", "NLP", "周宝健")
+
+            # Lite-summarized non-board lectures (should be returned newest first)
+            for sid, cid, date, model in [
+                ("716325", "40122", "2026-11-26", "gemini/gemini-2.5-flash-lite"),
+                ("717666", "40392", "2026-11-27", "gemini/gemini-2.5-flash-lite"),
+                ("700001", "40122", "2026-11-19", "deepseek/deepseek-v4-pro"),
+                ("756043", "38985", "2026-10-10", "gemini/gemini-2.5-flash-lite"),
+            ]:
+                db.insert_lecture(sid, cid, f"{date}第6-8节", date)
+                db.update_transcript(sid, "课堂转写文本")
+                db.update_summary(sid, GOOD_SUMMARY, model)
+                db.mark_processed(sid)
+
+            rows = db.get_lite_summary_lectures(["40122", "40392"], limit=8)
+            self.assertEqual([r["sub_id"] for r in rows], ["717666", "716325"])
+            self.assertEqual(rows[0]["course_title"], "算法与数据结构（H）")
+
+            # After upgrading summary_model, it disappears from the query.
+            db.update_summary("717666", GOOD_SUMMARY, "gemini/gemini-4-hydrogen")
+            rows_after = db.get_lite_summary_lectures(["40122", "40392"], limit=8)
+            self.assertEqual([r["sub_id"] for r in rows_after], ["716325"])
+            db.conn.close()
 
 
 if __name__ == "__main__":

@@ -230,6 +230,66 @@ def _drive_lectures(client: ICourseClient, db: Database,
             scheduler.audio_downloader.release(sub_id)
 
 
+def _upgrade_lite_summaries(
+    db: Database,
+    summarizer: Summarizer | None,
+    reporter: Reporter,
+    boards: BoardStage | None = None,
+    limit: int = 8,
+) -> int:
+    """Re-summarize non-board lectures that fell back to a *-lite model.
+
+    Board-enabled courses are skipped here and upgraded inside
+    ``boards.backfill()`` so their stored board readings and pre-board
+    summaries stay intact.
+    """
+    if summarizer is None or not config.COURSE_IDS:
+        return 0
+    from src.ai import bucketer
+    from src.pipeline.board_stage import is_lite_model
+
+    non_board_ids = [
+        cid for cid in config.COURSE_IDS
+        if not (boards is not None and boards.wants(cid))
+    ]
+    candidates = db.get_lite_summary_lectures(non_board_ids, limit=limit)
+    if not candidates:
+        return 0
+
+    reporter.resummarize_header(len(candidates))
+    upgraded = 0
+    for row in candidates:
+        sub_id = str(row["sub_id"])
+        course_title = row.get("course_title") or row["course_id"]
+        sub_title = row.get("sub_title") or sub_id
+        old_model = row.get("summary_model") or ""
+        old_len = len(row.get("summary") or "")
+        reporter.resummarize_one(course_title, sub_title)
+        try:
+            kept_pages = db.get_done_ppt_pages(sub_id)
+            prompt_text, mode = bucketer.assemble(row["transcript"], None, kept_pages)
+            reporter.info(
+                f"    [Resummarize] {sub_id}: mode={mode}, prompt={len(prompt_text)} chars"
+            )
+            summary, model_used = summarizer.summarize(course_title, prompt_text)
+            if not summary or is_lite_model(model_used):
+                reporter.info(
+                    f"    [Resummarize] {sub_id}: skipped (model={model_used})"
+                )
+                continue
+            db.update_summary(sub_id, summary, model_used)
+            upgraded += 1
+            reporter.info(
+                f"    [Resummarize] Upgraded {sub_id}: {old_model} -> {model_used} "
+                f"({old_len} -> {len(summary)} chars)"
+            )
+        except Exception as e:
+            reporter.info(
+                f"    [Resummarize] Failed for {sub_id}: {type(e).__name__}: {e}"
+            )
+    return upgraded
+
+
 def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
                 email_items: list) -> None:
     """Append any previously-processed-but-unsent lectures, then send."""
@@ -369,6 +429,8 @@ def run():
 
     finally:
         scheduler.shutdown()
+
+    _upgrade_lite_summaries(db, summarizer, reporter, boards)
 
     if boards is not None:
         boards.backfill(client, db, summarizer, _check_session)

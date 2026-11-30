@@ -374,6 +374,42 @@ class BackfillTest(unittest.TestCase):
         entry = scene.reopened().get("1")
         self.assertEqual((entry["in_summary"], entry["rewrites"]), (False, 3))   # given up after three runs
 
+    def test_a_lite_board_summary_is_upgraded_without_recapturing(self):
+        lectures = [{"sub_id": 1, "date": "2026-10-09"}, {"sub_id": 2, "date": "2026-10-16"}]
+        rows = {
+            "1": {"summary": SUMMARY, "transcript": "speech " * 50, "summary_model": "deepseek/deepseek-v4-pro"},
+            "2": {"summary": SUMMARY, "transcript": "speech " * 50, "summary_model": "deepseek/deepseek-v4-pro"},
+        }
+        scene = Scene(self, backfill_per_run=2)
+        self.run_backfill(scene, lectures, rows)
+        self.assertEqual(scene.captures, 2)
+        # Simulate both having been rewritten by a lite fallback model.
+        for sid in ("1", "2"):
+            rows[sid]["summary"] = board_stage.summary_with_boards(SUMMARY, [
+                {"n": 1, "first_ms": 0, "last_ms": 1, "text": "x", "by": "m"}])
+            rows[sid]["summary_model"] = "gemini/gemini-2.5-flash-lite"
+
+        upgraded_models = {}
+        client = SimpleNamespace(get_course_detail=lambda course_id: {"title": "课", "lectures": lectures})
+        db = SimpleNamespace(
+            get_lecture=rows.get,
+            get_done_ppt_pages=lambda sub_id: [],
+            update_summary=lambda sub_id, text, model: (
+                rows[sub_id].update(summary=text, summary_model=model),
+                upgraded_models.update({sub_id: model}),
+            ),
+        )
+        summarizer = SimpleNamespace(summarize=lambda title, prompt: (SUMMARY, "gemini/gemini-4-hydrogen"))
+        later = Scene(self, directory=scene.dir, backfill_per_run=1)
+        later.stage.backfill(client, db, summarizer)
+
+        self.assertEqual(later.captures, 0)
+        self.assertEqual(upgraded_models, {"1": "gemini/gemini-4-hydrogen", "2": "gemini/gemini-4-hydrogen"})
+        # Next run: no longer lite, so nothing is redone.
+        upgraded_models.clear()
+        Scene(self, directory=scene.dir, backfill_per_run=1).stage.backfill(client, db, summarizer)
+        self.assertEqual(upgraded_models, {})
+
     def test_older_lectures_are_left_alone_by_default(self):
         scene = Scene(self)
         rows = {"1": {"summary": SUMMARY, "transcript": "speech"}}

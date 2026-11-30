@@ -372,6 +372,30 @@ class Database:
                 (summary, model, sub_id),
             )
 
+    def get_lite_summary_lectures(
+        self, course_ids: list[str], limit: int = 8,
+    ) -> list[dict]:
+        """Return processed lectures in ``course_ids`` summarized by a *-lite
+        fallback model, newest first, so they can be upgraded from stored
+        transcript + PPT OCR without re-downloading media."""
+        if not course_ids or limit <= 0:
+            return []
+        placeholders = ",".join("?" * len(course_ids))
+        rows = self.conn.execute(
+            f"""SELECT l.*, c.title AS course_title
+                FROM lectures l
+                JOIN courses c ON l.course_id = c.course_id
+                WHERE l.course_id IN ({placeholders})
+                  AND l.processed_at IS NOT NULL
+                  AND l.transcript IS NOT NULL
+                  AND trim(l.transcript) != ''
+                  AND lower(COALESCE(l.summary_model, '')) LIKE '%lite%'
+                ORDER BY l.date DESC, l.sub_id DESC
+                LIMIT ?""",
+            (*course_ids, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def reset_emailed(self, sub_id: str):
         """Clear emailed_at so a re-summarized lecture re-sends on next run."""
         with self.conn:
