@@ -26,6 +26,22 @@ USER_AGENT = (
 # 同名 provider 多次出现 → resolve_model_providers() 把它们的 models 合并到首次出
 # 现的那条；这避免 Summarizer 内部按 name 索引 client 字典时被后写覆盖。
 MODEL_PROVIDERS: list[dict] = [
+    # Google Gemini free tier (20 requests/day per model, reset 16:00 CST).
+    # Same four strong models validated on this key in src/ai/board_reader.py;
+    # lite models and gemini-2.5-flash (routes to gemini-3.5-flash-lite from
+    # 2026-12-01) are omitted to avoid truncated / whitespace-corrupted notes.
+    {
+        "name": "gemini",
+        "api_key_env": "GEMINI_API_KEY",
+        "base_url_env": "GEMINI_BASE_URL",
+        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "models": [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3-flash-preview",
+        ],
+    },
     {
         "name": "modelscope",
         "api_key_env": "DASHSCOPE_API_KEY",
@@ -57,18 +73,6 @@ MODEL_PROVIDERS: list[dict] = [
     #         "Qwen/Qwen3.5-397B-A17B",
     #     ],
     # },
-    {
-        "name": "gemini",
-        "api_key_env": "GEMINI_API_KEY",
-        "base_url_env": "GEMINI_BASE_URL",
-        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "models": [
-            "gemini-2.5-flash-lite",
-            "gemini-3.5-flash",
-            "gemini-2.5-flash",
-            "gemini-3-flash-preview",
-        ],
-    }
 ]
 
 

@@ -95,8 +95,12 @@ class Summarizer:
                 "No model provider available. "
                 "Set at least one provider's API key (e.g. DASHSCOPE_API_KEY)."
             )
+        # Disable implicit SDK retries (default 2) so Gemini free-tier 429/503
+        # responses don't silently burn multiple daily requests per attempt.
         self._clients = {
-            p["name"]: OpenAI(api_key=p["api_key"], base_url=p["base_url"])
+            p["name"]: OpenAI(
+                api_key=p["api_key"], base_url=p["base_url"], max_retries=0,
+            )
             for p in self.providers
         }
 
@@ -199,7 +203,7 @@ class Summarizer:
                 },
             ],
             # temperature=0.3,
-            timeout=180,
+            timeout=300,
         )
         result = response.choices[0].message.content or ""
         elapsed = time.time() - t0
@@ -238,6 +242,9 @@ class Summarizer:
         errors = []
         for provider in self.providers:
             client = self._clients[provider["name"]]
+            skip_transient_retry = (
+                provider["name"] == "gemini" and len(provider["models"]) > 1
+            )
             for model in provider["models"]:
                 model_id = f"{provider['name']}/{model}"
                 attempts = 3
@@ -257,7 +264,11 @@ class Summarizer:
                             print(f"[Summarizer] invalid output; retrying "
                                   f"{model_id}")
                             continue
-                        if attempt < attempts and self._is_transient_llm_error(e):
+                        if (
+                            not skip_transient_retry
+                            and attempt < attempts
+                            and self._is_transient_llm_error(e)
+                        ):
                             wait_s = 20 * attempt
                             print(f"[Summarizer] transient error; retrying "
                                   f"{model_id} in {wait_s}s")
