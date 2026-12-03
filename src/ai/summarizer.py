@@ -228,6 +228,17 @@ class Summarizer:
             )
         return result
 
+    @staticmethod
+    def _is_overload_error(exc: Exception) -> bool:
+        """503/high-demand spikes (worth one later pass) vs 429 quota spent."""
+        msg = str(exc).lower()
+        if any(m in msg for m in ("429", "rate limit", "resource_exhausted")):
+            return False
+        return any(
+            marker in msg
+            for marker in ("503", "unavailable", "temporarily", "high demand")
+        )
+
     def summarize(self, title: str, content: str) -> tuple[str, str]:
         """Summarize lecture, trying providers in MODEL_PROVIDERS order.
 
@@ -242,39 +253,55 @@ class Summarizer:
         errors = []
         for provider in self.providers:
             client = self._clients[provider["name"]]
-            skip_transient_retry = (
+            is_gemini_pool = (
                 provider["name"] == "gemini" and len(provider["models"]) > 1
             )
-            for model in provider["models"]:
-                model_id = f"{provider['name']}/{model}"
-                attempts = 3
-                for attempt in range(1, attempts + 1):
-                    try:
-                        result = self._call_llm(client, model, title, content)
-                        self._validate_summary_text(result)
-                        return (result, model_id)
-                    except Exception as e:
-                        print(f"[Summarizer] {model_id} attempt "
-                              f"{attempt}/{attempts} failed: "
-                              f"{type(e).__name__}: {e}")
-                        errors.append(f"{model_id} attempt {attempt}: {e}")
-                        if attempt < attempts and isinstance(
-                            e, InvalidSummaryError
-                        ):
-                            print(f"[Summarizer] invalid output; retrying "
-                                  f"{model_id}")
-                            continue
-                        if (
-                            not skip_transient_retry
-                            and attempt < attempts
-                            and self._is_transient_llm_error(e)
-                        ):
-                            wait_s = 20 * attempt
-                            print(f"[Summarizer] transient error; retrying "
-                                  f"{model_id} in {wait_s}s")
-                            time.sleep(wait_s)
-                            continue
-                        break
+            models_to_try = list(provider["models"])
+            max_passes = 2 if is_gemini_pool else 1
+            for pass_num in range(1, max_passes + 1):
+                overloaded_models: list[str] = []
+                for model in models_to_try:
+                    model_id = f"{provider['name']}/{model}"
+                    attempts = 3
+                    for attempt in range(1, attempts + 1):
+                        try:
+                            result = self._call_llm(client, model, title, content)
+                            self._validate_summary_text(result)
+                            return (result, model_id)
+                        except Exception as e:
+                            print(f"[Summarizer] {model_id} attempt "
+                                  f"{attempt}/{attempts} failed: "
+                                  f"{type(e).__name__}: {e}")
+                            errors.append(f"{model_id} attempt {attempt}: {e}")
+                            if attempt < attempts and isinstance(
+                                e, InvalidSummaryError
+                            ):
+                                print(f"[Summarizer] invalid output; retrying "
+                                      f"{model_id}")
+                                continue
+                            if is_gemini_pool:
+                                if self._is_overload_error(e):
+                                    overloaded_models.append(model)
+                                break
+                            if (
+                                attempt < attempts
+                                and self._is_transient_llm_error(e)
+                            ):
+                                wait_s = 20 * attempt
+                                print(f"[Summarizer] transient error; retrying "
+                                      f"{model_id} in {wait_s}s")
+                                time.sleep(wait_s)
+                                continue
+                            break
+                if pass_num < max_passes and overloaded_models:
+                    print(
+                        f"[Summarizer] {provider['name']} overloaded on "
+                        f"{', '.join(overloaded_models)}; waiting 30s for pass 2"
+                    )
+                    time.sleep(30)
+                    models_to_try = overloaded_models
+                else:
+                    break
 
         raise RuntimeError(
             "All LLM models failed:\n" + "\n".join(errors)

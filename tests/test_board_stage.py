@@ -383,11 +383,14 @@ class BackfillTest(unittest.TestCase):
         scene = Scene(self, backfill_per_run=2)
         self.run_backfill(scene, lectures, rows)
         self.assertEqual(scene.captures, 2)
-        # Simulate both having been rewritten by a lite fallback model.
-        for sid in ("1", "2"):
+        # Simulate one rewritten by a lite model and one by gemini-3-flash-preview.
+        for sid, low_model in (
+            ("1", "gemini/gemini-2.5-flash-lite"),
+            ("2", "gemini/gemini-3-flash-preview"),
+        ):
             rows[sid]["summary"] = board_stage.summary_with_boards(SUMMARY, [
                 {"n": 1, "first_ms": 0, "last_ms": 1, "text": "x", "by": "m"}])
-            rows[sid]["summary_model"] = "gemini/gemini-2.5-flash-lite"
+            rows[sid]["summary_model"] = low_model
 
         upgraded_models = {}
         client = SimpleNamespace(get_course_detail=lambda course_id: {"title": "课", "lectures": lectures})

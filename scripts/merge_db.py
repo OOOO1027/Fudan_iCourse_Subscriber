@@ -87,14 +87,22 @@ def merge(local_path: str, remote_path: str):
                 WHERE main.lectures.sub_id = l.sub_id
             """)
 
-            # 4) PPT pages: insert local-only rows.  Existing rows are left
-            # untouched — if it's already in the remote DB the previous run
-            # already handled it, and we have no business second-guessing.
+            # 4) PPT pages: insert local-only rows, and progress existing
+            #    'pending' rows forward when local completed OCR.  Already
+            #    finished remote rows stay untouched.
             conn.execute("""
-                INSERT OR IGNORE INTO main.ppt_pages
+                INSERT INTO main.ppt_pages
                     (sub_id, page_num, created_sec, pptimgurl, text, ocr_status, ocr_at, dhash)
                 SELECT sub_id, page_num, created_sec, pptimgurl, text, ocr_status, ocr_at, dhash
                 FROM local.ppt_pages
+                WHERE true
+                ON CONFLICT(sub_id, page_num) DO UPDATE SET
+                    text       = COALESCE(excluded.text, main.ppt_pages.text),
+                    ocr_status = excluded.ocr_status,
+                    ocr_at     = COALESCE(excluded.ocr_at, main.ppt_pages.ocr_at),
+                    dhash      = COALESCE(excluded.dhash, main.ppt_pages.dhash)
+                WHERE main.ppt_pages.ocr_status = 'pending'
+                  AND excluded.ocr_status != 'pending'
             """)
 
             # 6) all_courses (catalog): upsert local rows into remote.  We take

@@ -375,9 +375,10 @@ class Database:
     def get_lite_summary_lectures(
         self, course_ids: list[str], limit: int = 8,
     ) -> list[dict]:
-        """Return processed lectures in ``course_ids`` summarized by a *-lite
-        fallback model, newest first, so they can be upgraded from stored
-        transcript + PPT OCR without re-downloading media."""
+        """Return processed lectures in ``course_ids`` summarized by a low-tier
+        fallback model (*-lite or gemini-3-flash-preview), newest first, so
+        they can be upgraded from stored transcript + PPT OCR without
+        re-downloading media."""
         if not course_ids or limit <= 0:
             return []
         placeholders = ",".join("?" * len(course_ids))
@@ -389,7 +390,10 @@ class Database:
                   AND l.processed_at IS NOT NULL
                   AND l.transcript IS NOT NULL
                   AND trim(l.transcript) != ''
-                  AND lower(COALESCE(l.summary_model, '')) LIKE '%lite%'
+                  AND (
+                      lower(COALESCE(l.summary_model, '')) LIKE '%lite%'
+                      OR lower(COALESCE(l.summary_model, '')) LIKE '%gemini-3-flash-preview%'
+                  )
                 ORDER BY l.date DESC, l.sub_id DESC
                 LIMIT ?""",
             (*course_ids, limit),

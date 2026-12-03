@@ -54,8 +54,15 @@ STALL = 180          # seconds without a new frame before a stream counts as stu
 RECORD_HEADING = "### 板书记录"
 
 
-def is_lite_model(model: str | None) -> bool:
-    return bool(model) and "lite" in str(model).lower()
+def is_low_tier_model(model: str | None) -> bool:
+    if not model:
+        return False
+    lower = str(model).lower()
+    return "lite" in lower or "gemini-3-flash-preview" in lower
+
+
+# Backward-compatible alias for callers checking lite fallback summaries.
+is_lite_model = is_low_tier_model
 
 GUIDE = (
     "【板书说明】材料末尾的【板书识读】是老师课上手写在黑板上的内容：程序从回放画面中逐块提取，"

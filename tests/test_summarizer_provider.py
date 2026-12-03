@@ -19,6 +19,7 @@ if "openai" not in sys.modules:
         fake_openai.OpenAI = _StubOpenAI
         sys.modules["openai"] = fake_openai
 
+from scripts import merge_db
 from src.ai import summarizer as summarizer_mod
 from src.ai.summarizer import InvalidSummaryError, Summarizer
 from src.data.database import Database
@@ -53,13 +54,14 @@ class ProviderOrderTests(unittest.TestCase):
             [
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
+                "gemini-3.7-flash",
                 "gemini-3.6-flash",
-                "gemini-3-flash-preview",
             ],
         )
         for model in gemini_models:
             self.assertNotIn("lite", model)
             self.assertNotEqual(model, "gemini-2.5-flash")
+            self.assertNotEqual(model, "gemini-3-flash-preview")
 
 
 class SummarizerRetryTests(unittest.TestCase):
@@ -107,6 +109,43 @@ class SummarizerRetryTests(unittest.TestCase):
             ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"],
         )
         mock_sleep.assert_not_called()
+
+    def test_gemini_second_pass_retries_only_503_models_not_429(self):
+        s = Summarizer.__new__(Summarizer)
+        s.providers = [{
+            "name": "gemini",
+            "models": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"],
+        }]
+        s._clients = {"gemini": object()}
+        seen = []
+
+        def fake_call(client, model, title, content):
+            seen.append(model)
+            if len(seen) <= 3:
+                if model == "gemini-3.8-flash":
+                    raise RuntimeError("Error code: 429 - resource_exhausted")
+                raise RuntimeError("Error code: 503 - high demand")
+            if model == "gemini-3.6-flash":
+                return GOOD_SUMMARY
+            raise RuntimeError("Error code: 503 - high demand")
+
+        s._call_llm = fake_call
+        with patch.object(summarizer_mod.time, "sleep") as mock_sleep:
+            text, model_used = s.summarize("测试课", "转写内容")
+
+        self.assertEqual(text, GOOD_SUMMARY)
+        self.assertEqual(model_used, "gemini/gemini-3.6-flash")
+        self.assertEqual(
+            seen,
+            [
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+            ],
+        )
+        mock_sleep.assert_called_once_with(30)
 
     def test_gemini_still_retries_invalid_summary_output(self):
         s = Summarizer.__new__(Summarizer)
@@ -160,12 +199,13 @@ class LiteSummaryQueryTests(unittest.TestCase):
             db.upsert_course("40392", "算法与数据结构（H）", "黄增峰")
             db.upsert_course("38985", "NLP", "周宝健")
 
-            # Lite-summarized non-board lectures (should be returned newest first)
+            # Low-tier summarized non-board lectures (should be returned newest first)
             for sid, cid, date, model in [
                 ("716325", "40122", "2026-11-26", "gemini/gemini-2.5-flash-lite"),
                 ("717666", "40392", "2026-11-27", "gemini/gemini-2.5-flash-lite"),
-                ("700001", "40122", "2026-11-19", "deepseek/deepseek-v4-pro"),
-                ("756043", "38985", "2026-10-10", "gemini/gemini-2.5-flash-lite"),
+                ("719712", "40122", "2026-12-01", "gemini/gemini-3-flash-preview"),
+                ("700001", "40122", "2026-11-19", "gemini/gemini-3.6-flash"),
+                ("756043", "38985", "2026-10-10", "gemini/gemini-3-flash-preview"),
             ]:
                 db.insert_lecture(sid, cid, f"{date}第6-8节", date)
                 db.update_transcript(sid, "课堂转写文本")
@@ -173,14 +213,56 @@ class LiteSummaryQueryTests(unittest.TestCase):
                 db.mark_processed(sid)
 
             rows = db.get_lite_summary_lectures(["40122", "40392"], limit=8)
-            self.assertEqual([r["sub_id"] for r in rows], ["717666", "716325"])
-            self.assertEqual(rows[0]["course_title"], "算法与数据结构（H）")
+            self.assertEqual([r["sub_id"] for r in rows], ["719712", "717666", "716325"])
+            self.assertEqual(rows[0]["course_title"], "人工智能")
 
             # After upgrading summary_model, it disappears from the query.
-            db.update_summary("717666", GOOD_SUMMARY, "gemini/gemini-4-hydrogen")
+            db.update_summary("719712", GOOD_SUMMARY, "gemini/gemini-4-hydrogen")
             rows_after = db.get_lite_summary_lectures(["40122", "40392"], limit=8)
-            self.assertEqual([r["sub_id"] for r in rows_after], ["716325"])
+            self.assertEqual([r["sub_id"] for r in rows_after], ["717666", "716325"])
             db.conn.close()
+
+
+class MergePptPagesTests(unittest.TestCase):
+    def test_merge_progresses_pending_ppt_pages_to_done_without_clobbering_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            remote_path = str(Path(tmp) / "remote.db")
+            local_path = str(Path(tmp) / "local.db")
+
+            remote_db = Database(remote_path)
+            remote_db.upsert_course("38985", "NLP", "周宝健")
+            remote_db.insert_lecture("720314", "38985", "2026-12-02第6-8节", "2026-12-02")
+            remote_db.insert_ppt_pages_pending(
+                "720314",
+                [
+                    {"page_num": 1, "created_sec": 10, "pptimgurl": "u1"},
+                    {"page_num": 2, "created_sec": 20, "pptimgurl": "u2"},
+                ],
+            )
+            remote_db.update_ppt_page("720314", 2, "remote-done", "done")
+            remote_db.conn.close()
+
+            local_db = Database(local_path)
+            local_db.upsert_course("38985", "NLP", "周宝健")
+            local_db.insert_lecture("720314", "38985", "2026-12-02第6-8节", "2026-12-02")
+            local_db.insert_ppt_pages_pending(
+                "720314",
+                [
+                    {"page_num": 1, "created_sec": 10, "pptimgurl": "u1"},
+                    {"page_num": 2, "created_sec": 20, "pptimgurl": "u2"},
+                ],
+            )
+            local_db.update_ppt_page("720314", 1, "local-ocr", "done")
+            local_db.update_ppt_page("720314", 2, "should-not-overwrite", "invalid")
+            local_db.conn.close()
+
+            merge_db.merge(local_path, remote_path)
+
+            merged = Database(remote_path)
+            done = {p["page_num"]: p["text"] for p in merged.get_done_ppt_pages("720314")}
+            self.assertEqual(done, {1: "local-ocr", 2: "remote-done"})
+            self.assertEqual(merged.count_pending_ppt_pages("720314"), 0)
+            merged.conn.close()
 
 
 if __name__ == "__main__":
