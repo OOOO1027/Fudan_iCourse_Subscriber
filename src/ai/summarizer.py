@@ -103,6 +103,7 @@ class Summarizer:
             )
             for p in self.providers
         }
+        self._last_success_ts: float | None = None
 
     @staticmethod
     def _is_transient_llm_error(exc: Exception) -> bool:
@@ -239,6 +240,15 @@ class Summarizer:
             for marker in ("503", "unavailable", "temporarily", "high demand")
         )
 
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        """429/TPM rate-limit responses (retried only when cooldown pacing is enabled)."""
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in ("429", "rate limit", "ratelimit", "resource_exhausted")
+        )
+
     def summarize(self, title: str, content: str) -> tuple[str, str]:
         """Summarize lecture, trying providers in MODEL_PROVIDERS order.
 
@@ -250,6 +260,23 @@ class Summarizer:
         if not content or not content.strip():
             return ("（内容为空）", "")
 
+        cooldown_sec = max(
+            0, int(getattr(config, "SUMMARIZE_COOLDOWN_SEC", 0) or 0)
+        )
+        if cooldown_sec > 0:
+            last_ts = getattr(self, "_last_success_ts", None)
+            if last_ts is not None:
+                remaining = cooldown_sec - (time.monotonic() - last_ts)
+                if remaining > 0:
+                    print(
+                        f"[Summarizer] Cooldown: waiting {remaining:.0f}s "
+                        "before next lecture"
+                    )
+                    time.sleep(remaining)
+
+        configured_passes = max(
+            0, int(getattr(config, "SUMMARIZE_MAX_PASSES", 0) or 0)
+        )
         errors = []
         for provider in self.providers:
             client = self._clients[provider["name"]]
@@ -257,7 +284,12 @@ class Summarizer:
                 provider["name"] == "gemini" and len(provider["models"]) > 1
             )
             models_to_try = list(provider["models"])
-            max_passes = 2 if is_gemini_pool else 1
+            if is_gemini_pool:
+                max_passes = configured_passes or (
+                    5 if cooldown_sec > 0 else 2
+                )
+            else:
+                max_passes = 1
             for pass_num in range(1, max_passes + 1):
                 overloaded_models: list[str] = []
                 for model in models_to_try:
@@ -267,6 +299,7 @@ class Summarizer:
                         try:
                             result = self._call_llm(client, model, title, content)
                             self._validate_summary_text(result)
+                            self._last_success_ts = time.monotonic()
                             return (result, model_id)
                         except Exception as e:
                             print(f"[Summarizer] {model_id} attempt "
@@ -280,7 +313,10 @@ class Summarizer:
                                       f"{model_id}")
                                 continue
                             if is_gemini_pool:
-                                if self._is_overload_error(e):
+                                if self._is_overload_error(e) or (
+                                    cooldown_sec > 0
+                                    and self._is_rate_limit_error(e)
+                                ):
                                     overloaded_models.append(model)
                                 break
                             if (
@@ -294,11 +330,18 @@ class Summarizer:
                                 continue
                             break
                 if pass_num < max_passes and overloaded_models:
-                    print(
-                        f"[Summarizer] {provider['name']} overloaded on "
-                        f"{', '.join(overloaded_models)}; waiting 30s for pass 2"
+                    wait_s = max(30, cooldown_sec) if cooldown_sec > 0 else 30
+                    reason = (
+                        "rate-limited/overloaded"
+                        if cooldown_sec > 0
+                        else "overloaded"
                     )
-                    time.sleep(30)
+                    print(
+                        f"[Summarizer] {provider['name']} {reason} on "
+                        f"{', '.join(overloaded_models)}; waiting {wait_s}s "
+                        f"for pass {pass_num + 1}/{max_passes}"
+                    )
+                    time.sleep(wait_s)
                     models_to_try = overloaded_models
                 else:
                     break

@@ -200,6 +200,15 @@ ALLOW_NO_VIDEO_FALLBACK = (
     in ("1", "true", "yes")
 )
 
+# 连续总结请求之间的最小冷却秒数（0 表示不限速；独立批量导出设为 65 避开每分钟 TPM 窗口）。
+SUMMARIZE_COOLDOWN_SEC = int(
+    os.environ.get("SUMMARIZE_COOLDOWN_SEC", "0").strip() or 0
+)
+# Gemini 模型池的最大重试轮次（0 表示沿用默认；独立批量导出可提高以跨过短时 429/503 波动）。
+SUMMARIZE_MAX_PASSES = int(
+    os.environ.get("SUMMARIZE_MAX_PASSES", "0").strip() or 0
+)
+
 # 板书提取（src/pipeline/board_stage.py）：只对这里列出的课程启用，留空则整个功能关闭。
 BOARD_COURSE_IDS = [
     c.strip()

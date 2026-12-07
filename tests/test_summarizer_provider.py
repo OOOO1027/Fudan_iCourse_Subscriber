@@ -190,6 +190,68 @@ class SummarizerRetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         mock_sleep.assert_called_once_with(20)
 
+    def test_gemini_cooldown_mode_retries_429_across_passes(self):
+        s = Summarizer.__new__(Summarizer)
+        s.providers = [{
+            "name": "gemini",
+            "models": ["gemini-4-hydrogen", "gemini-3.6-flash"],
+        }]
+        s._clients = {"gemini": object()}
+        seen = []
+
+        def fake_call(client, model, title, content):
+            seen.append(model)
+            # Pass 1 & Pass 2 hit 429/503; Pass 3 succeeds on gemini-3.6-flash.
+            if len(seen) <= 4:
+                if model == "gemini-4-hydrogen":
+                    raise RuntimeError("Error code: 503 - high demand")
+                raise RuntimeError("Error code: 429 - resource_exhausted")
+            if model == "gemini-3.6-flash":
+                return GOOD_SUMMARY
+            raise RuntimeError("Error code: 429 - resource_exhausted")
+
+        s._call_llm = fake_call
+        with patch.object(config, "SUMMARIZE_COOLDOWN_SEC", 65), \
+             patch.object(config, "SUMMARIZE_MAX_PASSES", 4), \
+             patch.object(summarizer_mod.time, "sleep") as mock_sleep:
+            text, model_used = s.summarize("测试课", "转写内容")
+
+        self.assertEqual(text, GOOD_SUMMARY)
+        self.assertEqual(model_used, "gemini/gemini-3.6-flash")
+        self.assertEqual(
+            seen,
+            [
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+            ],
+        )
+        self.assertEqual(mock_sleep.call_count, 2)
+        mock_sleep.assert_called_with(65)
+
+    def test_gemini_cooldown_paces_between_consecutive_summaries(self):
+        s = Summarizer.__new__(Summarizer)
+        s.providers = [{
+            "name": "gemini",
+            "models": ["gemini-4-hydrogen", "gemini-3.6-flash"],
+        }]
+        s._clients = {"gemini": object()}
+        s._call_llm = lambda client, model, title, content: GOOD_SUMMARY
+
+        # 1st call finishes at t=100; 2nd call starts at t=110 (only 10s later)
+        # -> should wait 55s before calling LLM again.
+        monotonic_values = iter([100.0, 110.0, 170.0])
+        with patch.object(config, "SUMMARIZE_COOLDOWN_SEC", 65), \
+             patch.object(summarizer_mod.time, "monotonic", side_effect=monotonic_values), \
+             patch.object(summarizer_mod.time, "sleep") as mock_sleep:
+            s.summarize("测试课1", "转写内容1")
+            s.summarize("测试课2", "转写内容2")
+
+        mock_sleep.assert_called_once_with(55.0)
+
 
 class LiteSummaryQueryTests(unittest.TestCase):
     def test_get_lite_summary_lectures_filters_to_lite_processed_rows(self):

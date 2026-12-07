@@ -146,6 +146,8 @@ jobs:
           SKIP_EVENING_COURSE_IDS: ${{ inputs.skip_evening_course_ids }}
           SKIP_CATALOG_CRAWL: "1"
           ALLOW_NO_VIDEO_FALLBACK: "1"
+          SUMMARIZE_COOLDOWN_SEC: "65"
+          SUMMARIZE_MAX_PASSES: "6"
           DB_PATH: ${{ runner.temp }}/oneoff.db
           DATA_DIR: ${{ runner.temp }}/oneoff-data
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
