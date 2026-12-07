@@ -22,6 +22,7 @@ When multiple course IDs are given:
 """
 
 import argparse
+import json
 import os
 import smtplib
 import sys
@@ -45,8 +46,29 @@ from src.api.emailer import _EMAIL_CSS, _PYGMENTS_CSS, _md_to_html  # noqa: E402
 # pre-scaled latex images appear too small. This CSS lets the renderer
 # size them naturally based on the image's intrinsic dimensions instead.
 _PDF_LATEX_CSS = (
+    "@page {\n"
+    "    size: A4;\n"
+    "    margin: 18mm 16mm 20mm 16mm;\n"
+    "    @bottom-center {\n"
+    "        content: counter(page) \" / \" counter(pages);\n"
+    "        font-size: 10px;\n"
+    "        color: #7f8c8d;\n"
+    "        font-family: \"Microsoft YaHei\", \"Noto Sans CJK SC\", sans-serif;\n"
+    "    }\n"
+    "}\n"
     "img { max-width: 100% !important; height: auto !important; }\n"
-    'body { font-family: "Microsoft YaHei", sans-serif; }\n'
+    'body { font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; max-width: none; padding: 0; font-size: 13.5px; line-height: 1.65; }\n'
+    "h1 { color: #1a252f; margin-bottom: 6px; }\n"
+    "h2, h3, h4 { page-break-after: avoid; break-after: avoid; }\n"
+    "h2.lecture-heading { page-break-before: always; break-before: page; margin-top: 0; }\n"
+    ".toc { background: #f8f9fa; border: 1px solid #e1e4e8; border-radius: 6px; padding: 14px 18px; margin: 16px 0 24px 0; }\n"
+    ".toc h3 { margin-top: 0; margin-bottom: 8px; color: #2c3e50; }\n"
+    ".toc ol { margin: 0; padding-left: 22px; }\n"
+    ".toc li { margin-bottom: 3px; }\n"
+    ".toc a { color: #2c3e50; text-decoration: none; }\n"
+    "table { page-break-inside: auto; font-size: 12.5px; }\n"
+    "tr { page-break-inside: avoid; break-inside: avoid; }\n"
+    "pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; }\n"
 )
 
 
@@ -62,16 +84,29 @@ def _build_html(course_title: str, teacher: str, lectures: list[dict],
     """
     body_parts = [
         f"<h1>{escape(course_title)}</h1>",
-        f"<p>任课教师：{escape(teacher)}</p>",
-        "<hr>",
+        f"<p>任课教师：{escape(teacher)} &nbsp;|&nbsp; 共 {len(lectures)} 讲</p>",
     ]
-    for lec in lectures:
+    if pdf and len(lectures) > 1:
+        toc_items = [
+            f'<li><a href="#lec-{idx}">{escape(lec["sub_title"])} '
+            f'<small>({escape(lec["date"])})</small></a></li>'
+            for idx, lec in enumerate(lectures, 1)
+        ]
         body_parts.append(
-            f"<h2>{escape(lec['sub_title'])} "
+            '<div class="toc"><h3>目录</h3><ol>' + "\n".join(toc_items) + "</ol></div>"
+        )
+    else:
+        body_parts.append("<hr>")
+
+    for idx, lec in enumerate(lectures, 1):
+        cls = ' class="lecture-heading"' if pdf else ""
+        body_parts.append(
+            f'<h2 id="lec-{idx}"{cls}>{escape(lec["sub_title"])} '
             f"<small>({escape(lec['date'])})</small></h2>"
         )
         body_parts.append(_md_to_html(lec["summary"], cid_images=cid_images))
-        body_parts.append("<hr>")
+        if not pdf:
+            body_parts.append("<hr>")
 
     extra_css = f"\n{_PDF_LATEX_CSS}" if pdf else ""
     return (
@@ -209,8 +244,8 @@ def _query_course(db: Database, course_id: str,
     rows = db.conn.execute(
         """SELECT sub_id, sub_title, date, summary
            FROM lectures
-           WHERE course_id = ? AND summary IS NOT NULL
-           ORDER BY CAST(sub_id AS INTEGER) ASC""",
+           WHERE course_id = ? AND summary IS NOT NULL AND TRIM(summary) != ''
+           ORDER BY date ASC, CAST(sub_id AS INTEGER) ASC""",
         (course_id,),
     ).fetchall()
     lectures = [dict(row) for row in rows]
@@ -253,6 +288,10 @@ def main():
         "--db", default="data/icourse.db",
         help="Database path (default: data/icourse.db)",
     )
+    parser.add_argument(
+        "--output-dir", default="",
+        help="Write exported files directly to this directory instead of sending email",
+    )
     args = parser.parse_args()
 
     if not os.path.isfile(args.db):
@@ -272,9 +311,14 @@ def main():
     if sub_ids:
         print(f"Filtering to {len(sub_ids)} sub_id(s): {', '.join(sub_ids)}")
 
-    if not config.SMTP_EMAIL or not config.SMTP_PASSWORD or not config.RECEIVER_EMAIL:
+    output_dir = args.output_dir.strip()
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    elif not config.SMTP_EMAIL or not config.SMTP_PASSWORD or not config.RECEIVER_EMAIL:
         print("Email configuration incomplete. Set SMTP_EMAIL, SMTP_PASSWORD, RECEIVER_EMAIL.")
         sys.exit(1)
+
+    manifest: list[dict] = []
 
     if args.pdf:
         try:
@@ -283,7 +327,7 @@ def main():
             print("weasyprint is required for PDF export. Install it with: pip install weasyprint")
             sys.exit(1)
 
-        # PDF mode: one PDF per course, all PDFs in one email
+        # PDF mode: one PDF per course
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
         for cid in course_ids:
@@ -298,11 +342,40 @@ def main():
             pdf_bytes = weasyprint.HTML(string=html).write_pdf()
             filename = f"{_safe_filename(course_title)}_summaries.pdf"
             attachments.append((pdf_bytes, filename))
+            manifest.append({
+                "course_id": cid,
+                "title": course_title,
+                "teacher": teacher,
+                "filename": filename,
+                "bytes": len(pdf_bytes),
+                "lecture_count": len(lectures),
+                "lectures": [
+                    {
+                        "sub_id": str(lec["sub_id"]),
+                        "sub_title": lec["sub_title"],
+                        "date": lec["date"],
+                        "chars": len(lec["summary"] or ""),
+                    }
+                    for lec in lectures
+                ],
+            })
             print(f"  PDF ready ({len(pdf_bytes)} bytes): {filename}")
 
         if not attachments:
-            print("No courses with summaries found – nothing to send.")
+            print("No courses with summaries found – nothing to export.")
             sys.exit(0)
+
+        if output_dir:
+            for pdf_bytes, filename in attachments:
+                out_path = os.path.join(output_dir, filename)
+                with open(out_path, "wb") as f:
+                    f.write(pdf_bytes)
+                print(f"[OK] Saved: {out_path}")
+            manifest_path = os.path.join(output_dir, "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+            print(f"[OK] Manifest saved: {manifest_path}")
+            return
 
         subject = "[iCourse 课程摘要导出] " + ", ".join(titles)
         total_bytes = sum(len(b) for b, _ in attachments)
@@ -311,7 +384,7 @@ def main():
         print(f"[OK] Sent: {subject}")
 
     elif args.md:
-        # Markdown mode: one MD file per course, all files in one email
+        # Markdown mode: one MD file per course
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
         for cid in course_ids:
@@ -325,11 +398,30 @@ def main():
             markdown_bytes = markdown.encode("utf-8")
             filename = f"{_safe_filename(course_title)}_summaries.md"
             attachments.append((markdown_bytes, filename))
+            manifest.append({
+                "course_id": cid,
+                "title": course_title,
+                "teacher": teacher,
+                "filename": filename,
+                "bytes": len(markdown_bytes),
+                "lecture_count": len(lectures),
+            })
             print(f"  Markdown ready ({len(markdown_bytes)} bytes): {filename}")
 
         if not attachments:
-            print("No courses with summaries found – nothing to send.")
+            print("No courses with summaries found – nothing to export.")
             sys.exit(0)
+
+        if output_dir:
+            for md_bytes, filename in attachments:
+                out_path = os.path.join(output_dir, filename)
+                with open(out_path, "wb") as f:
+                    f.write(md_bytes)
+                print(f"[OK] Saved: {out_path}")
+            manifest_path = os.path.join(output_dir, "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+            return
 
         subject = "[iCourse 课程摘要导出] " + ", ".join(titles)
         total_bytes = sum(len(b) for b, _ in attachments)
@@ -338,13 +430,23 @@ def main():
         print(f"[OK] Sent: {subject}")
 
     else:
-        # Email mode: one CID-embedded HTML email per course
+        # HTML mode: write files when --output-dir is set, else send email
         sent = 0
         for cid in course_ids:
             result = _query_course(db, cid, sub_ids=sub_ids)
             if result is None:
                 continue
             course_title, teacher, lectures = result
+
+            if output_dir:
+                html = _build_html(course_title, teacher, lectures, pdf=False)
+                filename = f"{_safe_filename(course_title)}_summaries.html"
+                out_path = os.path.join(output_dir, filename)
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(html)
+                print(f"[OK] Saved: {out_path}")
+                sent += 1
+                continue
 
             cid_images: dict[str, bytes] = {}
             html = _build_html(course_title, teacher, lectures,
@@ -360,7 +462,7 @@ def main():
             sent += 1
 
         if sent == 0:
-            print("No courses with summaries found – nothing to send.")
+            print("No courses with summaries found – nothing to export.")
             sys.exit(0)
 
 

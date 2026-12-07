@@ -180,6 +180,19 @@ COURSE_IDS = [
     if c.strip()
 ]
 
+# 跳过晚课（第 11 节及以后，或标题含“晚”字样）的课程 ID 列表；留空表示不过滤。
+SKIP_EVENING_COURSE_IDS = [
+    c.strip()
+    for c in os.environ.get("SKIP_EVENING_COURSE_IDS", "").split(",")
+    if c.strip()
+]
+
+# 是否跳过全校学期课程目录爬取（一次性独立库导课场景设为 1 可节省数分钟）。
+SKIP_CATALOG_CRAWL = (
+    os.environ.get("SKIP_CATALOG_CRAWL", "").strip().lower()
+    in ("1", "true", "yes")
+)
+
 # 板书提取（src/pipeline/board_stage.py）：只对这里列出的课程启用，留空则整个功能关闭。
 BOARD_COURSE_IDS = [
     c.strip()

@@ -26,6 +26,7 @@ from src.api.icourse import ICourseClient
 from src.pipeline.lecture_selection import (
     lecture_needs_processing,
     promote_hidden_playbacks,
+    should_skip_lecture,
 )
 from src.pipeline.board_stage import BoardStage
 from src.pipeline.lecture_runner import LectureRunner
@@ -123,6 +124,26 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                 deduped.append(lec)
             lectures = deduped
 
+            if config.SKIP_EVENING_COURSE_IDS and str(course_id) in config.SKIP_EVENING_COURSE_IDS:
+                kept_lectures = []
+                skipped_evening = 0
+                for lec in lectures:
+                    if should_skip_lecture(course_id, lec, config.SKIP_EVENING_COURSE_IDS):
+                        skipped_evening += 1
+                        print(
+                            f"  [SkipEvening] {course_id}: skipping "
+                            f"{lec.get('sub_title', '')} ({lec.get('sub_id')})",
+                            flush=True,
+                        )
+                    else:
+                        kept_lectures.append(lec)
+                print(
+                    f"  [SkipEvening] {course_id}: kept {len(kept_lectures)}, "
+                    f"skipped {skipped_evening} evening lecture(s).",
+                    flush=True,
+                )
+                lectures = kept_lectures
+
             def _has_hidden_video(sub_id: str) -> bool:
                 try:
                     return bool(client.get_video_url(course_id, sub_id))
@@ -156,7 +177,11 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
             retry_only = [
                 {"sub_id": u["sub_id"], "sub_title": u["sub_title"],
                  "date": u["date"]}
-                for u in unprocessed if u["sub_id"] not in new_ids
+                for u in unprocessed
+                if u["sub_id"] not in new_ids
+                and not should_skip_lecture(
+                    course_id, u, config.SKIP_EVENING_COURSE_IDS,
+                )
             ]
             new_lectures.extend(retry_only)
             reporter.course_new_count(len(new_lectures))
@@ -399,7 +424,9 @@ def run():
     # or immediately if the database has no catalog data yet.
     has_catalog = db.has_all_courses()
     today = datetime.datetime.now().day
-    if not config.COURSE_IDS or not has_catalog or today in (5, 25):
+    if config.SKIP_CATALOG_CRAWL:
+        reporter.info("Skipping catalog crawl (SKIP_CATALOG_CRAWL enabled).")
+    elif not config.COURSE_IDS or not has_catalog or today in (5, 25):
         _crawl_semester_catalog(client, db, reporter)
     else:
         reporter.info("Skipping catalog crawl (has data, not the 5th or 25th).")

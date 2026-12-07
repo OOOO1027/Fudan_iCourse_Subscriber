@@ -1,11 +1,42 @@
 """Lecture queue selection helpers."""
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 
 from src.ai.summarizer import InvalidSummaryError, Summarizer
 
 
 PPT_ONLY_SUMMARY_MARKER = "本节没有可用语音转写"
+
+# Fudan University timetable: periods 1-5 morning, 6-10 afternoon,
+# 11-14 evening (18:30-22:00).  Match e.g. "第11-12节", "第11-13节", "第10-12节".
+_PERIOD_RANGE_RE = re.compile(r"第\s*(\d+)(?:\s*[-~—到]\s*(\d+))?\s*节")
+
+
+def is_evening_lecture(sub_title: str) -> bool:
+    """Return True when *sub_title* denotes a Fudan evening slot (period >= 11)."""
+    if not sub_title:
+        return False
+    if "晚" in sub_title:
+        return True
+    match = _PERIOD_RANGE_RE.search(sub_title)
+    if not match:
+        return False
+    start = int(match.group(1))
+    end = int(match.group(2)) if match.group(2) else start
+    return start >= 11 or end >= 11
+
+
+def should_skip_lecture(
+    course_id: str,
+    lecture: dict,
+    skip_evening_course_ids: Iterable[str],
+) -> bool:
+    """Return True if *lecture* should be excluded by per-course filters."""
+    skip_ids = {str(cid).strip() for cid in skip_evening_course_ids if str(cid).strip()}
+    if str(course_id) not in skip_ids:
+        return False
+    return is_evening_lecture(lecture.get("sub_title", ""))
 
 
 def has_usable_summary(existing: dict | None) -> bool:
