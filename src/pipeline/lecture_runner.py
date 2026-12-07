@@ -43,6 +43,7 @@ from src.pipeline.lecture_selection import (
     has_usable_summary,
 )
 from src.pipeline.ppt_pipeline import PPTPipeline
+from src.runtime import config
 from src.ai.transcriber import IncompleteAudioError, NoAudioStreamError
 
 if TYPE_CHECKING:
@@ -282,6 +283,28 @@ class LectureRunner:
         if handle is None:
             # AudioDownloader returns None when get_video_url() returned
             # None — i.e. the lecture has no playable video.
+            if config.ALLOW_NO_VIDEO_FALLBACK:
+                school_transcript = None
+                try:
+                    school_transcript = self._client.get_transcript(sub_id)
+                except Exception as e:
+                    self._reporter.info(
+                        f"    [Fallback] School transcript lookup failed for "
+                        f"{sub_id}: {type(e).__name__}: {e}"
+                    )
+                if school_transcript and school_transcript.strip():
+                    cleaned = school_transcript.strip()
+                    self._reporter.info(
+                        f"    [Fallback] No video URL; using school API "
+                        f"transcript ({len(cleaned)} chars)."
+                    )
+                    self._db.update_transcript(sub_id, cleaned)
+                    return cleaned, None
+                self._reporter.info(
+                    "    [Fallback] No video URL or school transcript; "
+                    "continuing with PPT-only summary."
+                )
+                return "", None
             self._reporter.lecture_skip_no_video(
                 existing.get("sub_title", sub_id) if existing else sub_id
             )

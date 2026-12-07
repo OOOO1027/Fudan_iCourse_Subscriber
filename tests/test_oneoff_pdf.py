@@ -79,6 +79,7 @@ class ExportAndBundleTests(unittest.TestCase):
                 oneoff_bundle.encrypt_db(str(db_path), str(enc_path))
                 oneoff_bundle.decrypt_db(str(enc_path), str(dec_path))
                 self.assertTrue(dec_path.is_file())
+                oneoff_bundle.print_status(str(dec_path), "38771")
             finally:
                 os.environ.pop("STUID", None)
                 os.environ.pop("UISPSW", None)

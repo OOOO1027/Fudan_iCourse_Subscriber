@@ -145,6 +145,7 @@ jobs:
           COURSE_IDS: ${{ inputs.course_ids }}
           SKIP_EVENING_COURSE_IDS: ${{ inputs.skip_evening_course_ids }}
           SKIP_CATALOG_CRAWL: "1"
+          ALLOW_NO_VIDEO_FALLBACK: "1"
           DB_PATH: ${{ runner.temp }}/oneoff.db
           DATA_DIR: ${{ runner.temp }}/oneoff-data
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
@@ -178,7 +179,8 @@ jobs:
           if [ -f "$RUNNER_TEMP/oneoff.db" ]; then
             sudo apt-get update
             sudo apt-get install -y fonts-noto-cjk libpango-1.0-0 libcairo2
-            pip install -q weasyprint pygments
+            python -m venv "$RUNNER_TEMP/pdf-venv"
+            "$RUNNER_TEMP/pdf-venv/bin/pip" install -q weasyprint markdown pygments pillow requests pycryptodome
             sudo mkdir -p /usr/local/share/fonts/custom
             sudo cp assets/MSYH.TTC /usr/local/share/fonts/custom/
             sudo cp assets/MSYHBD.TTC /usr/local/share/fonts/custom/
@@ -193,13 +195,13 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/oneoff.db" ]; then
             mkdir -p "$RUNNER_TEMP/pdfs"
-            python scripts/export_course.py \
+            "$RUNNER_TEMP/pdf-venv/bin/python" scripts/export_course.py \
               --db "$RUNNER_TEMP/oneoff.db" \
               --course-id "${{ inputs.course_ids }}" \
               --pdf \
               --output-dir "$RUNNER_TEMP/pdfs"
             if [ -n "$(ls -A "$RUNNER_TEMP/pdfs" 2>/dev/null)" ]; then
-              python scripts/oneoff_bundle.py seal "$RUNNER_TEMP/pdfs" "$RUNNER_TEMP/pdf-bundle.bin"
+              "$RUNNER_TEMP/pdf-venv/bin/python" scripts/oneoff_bundle.py seal "$RUNNER_TEMP/pdfs" "$RUNNER_TEMP/pdf-bundle.bin"
             fi
           fi
 

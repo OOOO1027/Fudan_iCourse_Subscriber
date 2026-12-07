@@ -86,7 +86,7 @@ def print_status(db_path: str, course_ids_csv: str) -> None:
                 """SELECT sub_id, sub_title, date, summary_model,
                           LENGTH(COALESCE(transcript, '')) AS tr_len,
                           LENGTH(COALESCE(summary, '')) AS sum_len,
-                          last_error
+                          error_msg
                    FROM lectures
                    WHERE course_id = ?
                    ORDER BY date ASC, CAST(sub_id AS INTEGER) ASC""",
@@ -99,7 +99,7 @@ def print_status(db_path: str, course_ids_csv: str) -> None:
             )
             for r in rows:
                 state = "OK" if (r["sum_len"] or 0) > 0 else "PENDING"
-                extra = f" err={r['last_error']}" if r["last_error"] else ""
+                extra = f" err={r['error_msg']}" if r["error_msg"] else ""
                 print(
                     f"  - [{state}] {r['sub_id']} {r['sub_title']} ({r['date']}) "
                     f"tr={r['tr_len']} sum={r['sum_len']} model={r['summary_model'] or '-'}{extra}"

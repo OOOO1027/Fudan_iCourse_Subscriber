@@ -193,6 +193,13 @@ SKIP_CATALOG_CRAWL = (
     in ("1", "true", "yes")
 )
 
+# 视频流不可用（No video URL）时是否允许降级：先尝试学校官方字幕接口
+# get_transcript()，若仍为空则退回仅基于 PPT OCR 总结（仅在独立导出任务中开启）。
+ALLOW_NO_VIDEO_FALLBACK = (
+    os.environ.get("ALLOW_NO_VIDEO_FALLBACK", "").strip().lower()
+    in ("1", "true", "yes")
+)
+
 # 板书提取（src/pipeline/board_stage.py）：只对这里列出的课程启用，留空则整个功能关闭。
 BOARD_COURSE_IDS = [
     c.strip()
