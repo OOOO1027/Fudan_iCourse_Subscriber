@@ -15,8 +15,10 @@ window.ICS = window.ICS || {};
 var _FORMULA_PLACEHOLDER_PREFIX = "";
 var _FORMULA_PLACEHOLDER_SUFFIX = "";
 var _SNIPPET_SCAN_LIMIT = 6000;
-var _MARKDOWN_RENDER_LIMIT = 20000;
-var _MARKDOWN_PAGE_SIZE = 12000;
+var _MARKDOWN_RENDER_LIMIT = 80000;
+var _MARKDOWN_PAGE_SIZE = 40000;
+var _PLAIN_FALLBACK_LIMIT = 200000;
+var _MAX_SAFE_LINE_LENGTH = 50000;
 
 function _escapeHtml(text) {
   return String(text || "")
@@ -109,24 +111,112 @@ function _restoreFormulas(html, formulas) {
   return html;
 }
 
-function _renderMarkdown(mdText) {
-  if (!mdText) return "";
-  var source = String(mdText);
-  if (source.length > _MARKDOWN_RENDER_LIMIT) {
-    return _renderLongPlainPreview(source);
+function _hasPathologicalLine(source) {
+  var lines = String(source || "").split(/\r?\n/);
+  for (var i = 0; i < lines.length; i++) {
+    if (lines[i].length > _MAX_SAFE_LINE_LENGTH) return true;
   }
+  return false;
+}
+
+/**
+ * Split a long Markdown document into pages near targetSize chars without
+ * breaking inside fenced code blocks (``` / ~~~) or display math blocks ($$).
+ */
+function _splitMarkdownPages(source, targetSize) {
+  var lines = String(source || "").split(/\r?\n/);
+  var pages = [];
+  var buf = [];
+  var bufLen = 0;
+  var startChar = 0;
+  var cursor = 0;
+  var inFence = false;
+  var fenceChar = "";
+  var inDisplayMath = false;
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    var trimmed = line.trim();
+    var lineWithNl = i < lines.length - 1 ? line + "\n" : line;
+
+    // Prefer breaking right before a heading or after a blank line once
+    // the current page has grown past targetSize and we are outside blocks.
+    var safeBoundary =
+      !inFence &&
+      !inDisplayMath &&
+      buf.length > 0 &&
+      bufLen >= targetSize &&
+      (trimmed === "" || /^#{1,6}\s+/.test(trimmed));
+    if (safeBoundary) {
+      var text = buf.join("\n");
+      pages.push({
+        text: text,
+        startChar: startChar + 1,
+        endChar: startChar + text.length,
+      });
+      startChar = cursor;
+      buf = [];
+      bufLen = 0;
+    }
+
+    // Track fenced code blocks and $$ display math blocks so we don't split them.
+    var fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch && !inDisplayMath) {
+      if (!inFence) {
+        inFence = true;
+        fenceChar = fenceMatch[1][0];
+      } else if (fenceMatch[1][0] === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
+    } else if (!inFence && /^\$\$/.test(trimmed)) {
+      // Single-line $$...$$ opens and closes on the same line.
+      var dollarBlocks = trimmed.match(/\$\$/g) || [];
+      if (dollarBlocks.length % 2 === 1) {
+        inDisplayMath = !inDisplayMath;
+      }
+    }
+
+    buf.push(line);
+    bufLen += lineWithNl.length;
+    cursor += lineWithNl.length;
+  }
+
+  if (buf.length > 0 || pages.length === 0) {
+    var tail = buf.join("\n");
+    pages.push({
+      text: tail,
+      startChar: tail.length ? startChar + 1 : 0,
+      endChar: startChar + tail.length,
+    });
+  }
+  return pages;
+}
+
+function _renderMarkdownUnchecked(source) {
+  if (!source) return "";
   var stashed = _stashFormulas(source);
   var rawHtml = marked.parse(stashed.text, { breaks: true });
   var restored = _restoreFormulas(rawHtml, stashed.formulas);
   return DOMPurify.sanitize(restored);
 }
 
+function _renderMarkdown(mdText) {
+  if (!mdText) return "";
+  var source = String(mdText);
+  if (source.length > _MARKDOWN_RENDER_LIMIT || _hasPathologicalLine(source)) {
+    return _renderLongPlainPreview(source);
+  }
+  return _renderMarkdownUnchecked(source);
+}
+
 function _renderMarkdownPage(mdText, page, pageSize) {
   var source = String(mdText || "");
   var size = Math.max(1000, Number(pageSize) || _MARKDOWN_PAGE_SIZE);
-  if (source.length <= _MARKDOWN_RENDER_LIMIT) {
+  var pathological = _hasPathologicalLine(source);
+  if (source.length <= _MARKDOWN_RENDER_LIMIT && !pathological) {
     return {
-      html: _renderMarkdown(source),
+      html: _renderMarkdownUnchecked(source),
       page: 1,
       pageCount: 1,
       startChar: source.length ? 1 : 0,
@@ -138,9 +228,10 @@ function _renderMarkdownPage(mdText, page, pageSize) {
     };
   }
   var compactedSource = _compactDisplaySource(source);
-  if (compactedSource.length <= _MARKDOWN_RENDER_LIMIT) {
+  var compactedPathological = _hasPathologicalLine(compactedSource);
+  if (compactedSource.length <= _MARKDOWN_RENDER_LIMIT && !compactedPathological) {
     return {
-      html: _renderMarkdown(compactedSource),
+      html: _renderMarkdownUnchecked(compactedSource),
       page: 1,
       pageCount: 1,
       startChar: compactedSource.length ? 1 : 0,
@@ -151,12 +242,32 @@ function _renderMarkdownPage(mdText, page, pageSize) {
       isPaged: false,
     };
   }
-  var isPaged = source.length > size;
+  // Structured Markdown paging for extra-long valid summaries (80k-200k chars).
+  if (compactedSource.length <= _PLAIN_FALLBACK_LIMIT && !compactedPathological) {
+    var pages = _splitMarkdownPages(compactedSource, size);
+    var mdPageCount = Math.max(1, pages.length);
+    var safeMdPage = Math.min(Math.max(1, Number(page) || 1), mdPageCount);
+    var slice = pages[safeMdPage - 1];
+    return {
+      html: _renderMarkdownUnchecked(slice.text),
+      page: safeMdPage,
+      pageCount: mdPageCount,
+      startChar: slice.startChar,
+      endChar: slice.endChar,
+      totalChars: compactedSource.length,
+      rawTotalChars: source.length,
+      isCompacted: compactedSource.length !== source.length,
+      isPaged: mdPageCount > 1,
+    };
+  }
+  // Plain-text fallback reserved strictly for pathological/malformed >200k blobs.
+  var fallbackSize = Math.min(size, 12000);
+  var isPaged = compactedSource.length > fallbackSize;
   var displaySource = isPaged ? compactedSource : source;
-  var pageCount = Math.max(1, Math.ceil(displaySource.length / size));
+  var pageCount = Math.max(1, Math.ceil(displaySource.length / fallbackSize));
   var safePage = Math.min(Math.max(1, Number(page) || 1), pageCount);
-  var start = (safePage - 1) * size;
-  var end = Math.min(displaySource.length, start + size);
+  var start = (safePage - 1) * fallbackSize;
+  var end = Math.min(displaySource.length, start + fallbackSize);
   var chunk = displaySource.slice(start, end);
   return {
     html: isPaged ? _renderPlainChunk(displaySource, start, end) : _renderMarkdown(chunk),
