@@ -90,6 +90,7 @@ async function _icsEncrypt(plainBytes, password, iterations) {
 }
 
 async function _icsBuildPasswordV2(secrets) {
+  if (secrets.dataKey) return _sha256Hex("ICSdata:" + secrets.dataKey);
   return await _sha256Hex("ICSv2:" + secrets.stuid + ":" + secrets.uispsw);
 }
 

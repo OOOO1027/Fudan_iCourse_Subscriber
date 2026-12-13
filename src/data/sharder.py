@@ -106,6 +106,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 
@@ -158,6 +159,7 @@ def _get_subscribed_set(conn: sqlite3.Connection) -> set[str]:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 (META_KEY_SUBSCRIBED, env_value),
             )
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('course_ids', ?)", (env_value,))
         raw = env_value
     else:
         row = conn.execute(
@@ -580,9 +582,25 @@ def reassemble_database(
     Used by the CI workflow on first run after the sharded format ships,
     and by tests that round-trip through shard → reassemble.
     """
-    if os.path.exists(output_db):
-        os.remove(output_db)
+    entries = index.get("shards")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Empty shard manifest")
+    if index.get("version", 0) > INDEX_VERSION:
+        raise ValueError("Newer database format; refusing to downgrade")
+    names = [s["name"] for s in entries]
+    if len(names) != len(set(names)) or any(
+        not re.fullmatch(r"[a-zA-Z0-9_-]+\.db\.gz\.enc", name) for name in names
+    ):
+        raise ValueError("Invalid shard name or duplicate shard")
+    if index.get("version", 0) >= 4 and META_SHARD_NAME not in names:
+        raise ValueError("Missing metadata shard")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_db))) as tmp:
+        candidate = os.path.join(tmp, "assembled.db")
+        _assemble(index, shards_dir, candidate, password)
+        os.replace(candidate, output_db)
 
+
+def _assemble(index, shards_dir, output_db, password):
     target = sqlite3.connect(output_db)
     try:
         target.executescript(_SCHEMA_SQL)
@@ -592,6 +610,9 @@ def reassemble_database(
             shard_path = os.path.join(shards_dir, shard["name"])
             with open(shard_path, "rb") as f:
                 encrypted = f.read()
+            if (len(encrypted) != shard.get("size")
+                    or hashlib.sha256(encrypted).hexdigest() != shard.get("sha256")):
+                raise ValueError("Shard integrity check failed: " + shard["name"])
             gzipped = crypto_box.decrypt(encrypted, password)
             if not crypto_box.is_gzip(gzipped):
                 raise ValueError(
@@ -607,34 +628,30 @@ def reassemble_database(
                 target.execute("ATTACH DATABASE ? AS shard", (tmp_path,))
                 try:
                     _migrate_shard_schema(target)
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.courses "
-                        "SELECT * FROM shard.courses"
-                    )
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.lectures "
-                        "SELECT * FROM shard.lectures"
-                    )
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.ppt_pages "
-                        "SELECT * FROM shard.ppt_pages"
-                    )
-                    # all_courses and meta are only ever populated in
-                    # the meta shard, but INSERT OR IGNORE makes this
-                    # safe even if a course-data shard happened to
-                    # carry rows for them (legacy shards do).
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.all_courses "
-                        "SELECT * FROM shard.all_courses"
-                    )
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.meta "
-                        "SELECT * FROM shard.meta"
-                    )
+                    for table in ("courses", "lectures", "ppt_pages", "all_courses", "meta"):
+                        # Legacy databases may have appended columns in a different order.
+                        columns = ",".join(row[1] for row in target.execute(
+                            f"PRAGMA main.table_info({table})"))
+                        # Older formats repeated catalog metadata across shards.
+                        mode = "OR IGNORE" if table in ("meta", "all_courses") and index.get("version", 0) < 4 else ""
+                        target.execute(f"INSERT {mode} INTO main.{table} ({columns}) "
+                                       f"SELECT {columns} FROM shard.{table}")
                     target.commit()
+                except Exception:
+                    target.rollback()
+                    raise
                 finally:
                     target.execute("DETACH DATABASE shard")
             finally:
                 os.unlink(tmp_path)
+        if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise ValueError("SQLite integrity check failed")
+        if target.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("Orphaned records in assembled database")
+        if index.get("version") == INDEX_VERSION:
+            expected = [str(cid) for s in index["shards"] for cid in s.get("course_ids", [])]
+            actual = [r[0] for r in target.execute("SELECT course_id FROM courses")]
+            if sorted(expected) != sorted(actual):
+                raise ValueError("Course inventory mismatch")
     finally:
         target.close()

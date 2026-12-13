@@ -298,7 +298,17 @@ async function _putRepoSecret(owner, repo, token, secretName,
   throw new Error(`GitHub API error ${res.status}: ${body}`);
 }
 
-async function _setCourseIdsSecret(owner, repo, token, courseIds) {
+async function _subscriptionVersion(owner, repo, token) {
+  const res = await fetch(`${_GH_API}/repos/${owner}/${repo}/actions/secrets/COURSE_IDS`,
+    { headers: _ghHeaders(token), cache: "no-store" });
+  if (res.status === 404) return "absent";
+  if (!res.ok) throw new Error("无法核对订阅版本，请检查 GitHub Secrets 权限：" + res.status);
+  const { updated_at } = await res.json();
+  if (!updated_at) throw new Error("没有收到订阅更新时间");
+  return updated_at;
+}
+
+async function _setCourseIdsSecret(owner, repo, token, courseIds, expectedVersion) {
   // Convenience: encrypts the comma-joined COURSE_IDS list against the
   // repo's public key and writes it as the ``COURSE_IDS`` secret in one
   // round-trip.  Returns the canonical list that was written so the UI
@@ -319,6 +329,9 @@ async function _setCourseIdsSecret(owner, repo, token, courseIds) {
   const cipherB64 = sodium.to_base64(
     cipher, sodium.base64_variants.ORIGINAL,
   );
+  if (expectedVersion && expectedVersion !== await _subscriptionVersion(owner, repo, token)) {
+    throw new Error("其他设备刚更新了订阅，本次未写入。请刷新并核对课程。");
+  }
   await _putRepoSecret(owner, repo, token, "COURSE_IDS", cipherB64, pub.key_id);
   return value;
 }
@@ -469,5 +482,7 @@ window.ICS.github = {
   triggerSingleRunWorkflow: _triggerSingleRunWorkflow,
   getRepoPublicKey: _getRepoPublicKey,
   putRepoSecret: _putRepoSecret,
+  sha256Hex: _ghSha256BytesHex,
+  subscriptionVersion: _subscriptionVersion,
   setCourseIdsSecret: _setCourseIdsSecret,
 };

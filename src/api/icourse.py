@@ -52,6 +52,21 @@ def fetch_ppt_image(client: "ICourseClient", item: dict,
     return None
 
 
+class PlaybackError(RuntimeError):
+    """Report a safe reason without persisting signed URLs or response bodies."""
+
+
+def check_playback_response(data):
+    code = str(data.get("code"))
+    if code == "0":
+        return
+    if code == "7001":
+        raise PlaybackError("not_open")
+    if code in ("401", "403") or "权限" in str(data.get("msg", "")):
+        raise PlaybackError("restricted")
+    raise PlaybackError("api_error")
+
+
 class ICourseClient:
     """Client for the iCourse API, operating through WebVPN."""
 
@@ -403,25 +418,11 @@ class ICourseClient:
         resp.raise_for_status()
         data = resp.json()
 
-        if data.get("code") != 0:
-            raise RuntimeError(
-                f"API error for sub {sub_id}: {data.get('msg')}"
-            )
-
+        check_playback_response(data)
         return data.get("data", {})
 
     def get_sub_info(self, course_id: str, sub_id: str) -> dict:
-        """Get lecture info including video URLs and timestamp.
-
-        Returns the data payload from the API.
-
-        Non-zero API codes that still ship a populated data payload
-        (notably 7001 "视频未到开放时间", the school's 24h pre-release
-        review gate) are returned as partial data so the caller can
-        extract the video URL from nested content.playback.url — the
-        gate scrubs top-level video_list/playurl but not the nested
-        URL.  Only raises on HTTP failure or an entirely empty payload.
-        """
+        """Fetch lecture metadata only when access has been granted."""
         url = (
             f"{self.base_url}"
             f"/courseapi/v3/portal-home-setting/get-sub-info"
@@ -431,38 +432,18 @@ class ICourseClient:
         })
         resp.raise_for_status()
         data = resp.json()
-        payload = data.get("data") or {}
-
-        if data.get("code") != 0 and not payload:
-            raise RuntimeError(
-                f"API error for sub-info {sub_id}: {data.get('msg')}"
-            )
-
-        return payload
+        check_playback_response(data)
+        return data.get("data") or {}
 
     def get_video_url(self, course_id: str, sub_id: str) -> str | None:
-        """Get a signed MP4 video URL for a specific lecture.
-
-        Cascades through URL sources, most- to least-preferred:
-          1. info.video_list[*].preview_url     — healthy lecture
-          2. info.playurl[*]                    — healthy alternate
-          3. info.content.playback.url          — review-gated (no extra call)
-          4. get-sub-detail content.playback.url — last resort
-
-        Sources 3 and 4 cover the school's pre-release review gate
-        (sub-info code 7001 "视频未到开放时间"), which scrubs top-level
-        video_list/playurl but leaves the URL in nested fields.  The
-        CDN itself does not enforce the gate, so a signed URL from
-        either source downloads successfully.
-
-        Returns the signed video URL string, or None if no source yields one.
-        """
+        """Distinguish an authorized empty response from an access/API error."""
         try:
             info = self.get_sub_info(course_id, sub_id)
-        except Exception as e:
-            print(f"    sub-info unavailable for {sub_id} "
-                  f"({type(e).__name__}); falling back to sub-detail")
-            info = {}
+        except PlaybackError:
+            raise
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            raise PlaybackError("restricted" if status in (401, 403) else "api_error") from None
 
         # Get server timestamp for signing
         now = info.get("now")
@@ -493,8 +474,6 @@ class ICourseClient:
                         base_url = v
                         break
 
-        # Review-gate fallback: nested content.playback.url is preserved
-        # even when code == 7001 scrubs the top-level fields above.
         if not base_url:
             playback = (info.get("content") or {}).get("playback") or {}
             nested = playback.get("url")
@@ -505,7 +484,6 @@ class ICourseClient:
                     if isinstance(content_now, (int, str)):
                         now = int(content_now)
 
-        # Last resort: hit get-sub-detail (gate-free) directly.
         if not base_url:
             try:
                 detail = self.get_sub_detail(course_id, sub_id)
@@ -513,8 +491,10 @@ class ICourseClient:
                 playback = content.get("playback", {})
                 if playback and playback.get("url"):
                     base_url = playback["url"]
+            except PlaybackError:
+                raise
             except Exception:
-                pass
+                raise PlaybackError("api_error") from None
 
         if not base_url:
             print(f"    No video URL found for {sub_id} (tried video_list, "

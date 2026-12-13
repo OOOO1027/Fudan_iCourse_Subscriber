@@ -1,6 +1,7 @@
 """Lecture queue selection helpers."""
 
 import re
+import time
 from collections.abc import Callable, Iterable
 
 from src.ai.summarizer import InvalidSummaryError, Summarizer
@@ -60,10 +61,15 @@ def lecture_needs_processing(
         return False
 
     sub_id = str(lecture["sub_id"])
+    if existing and not lecture.get("force_retry"):
+        if (existing.get("retry_at") or 0) > time.time():
+            return False
+        if existing.get("source_state") in ("ppt_only", "ocr_partial"):
+            return True
     if sub_id not in processed_sub_ids:
         return True
 
-    if existing and existing.get("summary") and not has_usable_summary(existing):
+    if not has_usable_summary(existing):
         return True
 
     if lecture.get("hidden_playback") and existing is not None:

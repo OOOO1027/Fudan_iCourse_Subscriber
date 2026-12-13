@@ -26,56 +26,21 @@ async function _gunzip(compressedBytes) {
   return result;
 }
 
-/* ── IndexedDB cache for decrypted shards (keyed by git blob sha) ────
-   Shard contents are content-addressed: a shard's git blob sha changes
-   only when its bytes change, so we can keep decrypted bytes around and
-   skip the network + decrypt + decompress chain on subsequent loads.
-*/
-var _idbName = "ics_cache_v2";
-// Cache the open Promise — every shard load fires _idbGet + _idbPut, and
-// without this each call opens its own connection.  Reopening costs ~10ms
-// on cold caches and accumulates fast over 100+ shard reads.
-var _idbPromise = null;
-
-function _idbOpen() {
-  if (_idbPromise) return _idbPromise;
-  _idbPromise = new Promise(function(resolve, reject) {
-    var req = indexedDB.open(_idbName, 1);
-    req.onupgradeneeded = function() { req.result.createObjectStore("blobs"); };
-    req.onsuccess = function() { resolve(req.result); };
-    req.onerror = function() {
-      // Don't cache failed opens — next call retries cleanly.
-      _idbPromise = null;
-      reject(req.error);
-    };
-  });
-  return _idbPromise;
-}
-
-async function _idbGet(key) {
-  var db = await _idbOpen();
-  return new Promise(function(resolve) {
-    var tx = db.transaction("blobs", "readonly");
-    var req = tx.objectStore("blobs").get(key);
-    req.onsuccess = function() { resolve(req.result || null); };
-    req.onerror = function() { resolve(null); };
-  });
-}
-
-async function _idbPut(key, value) {
-  var db = await _idbOpen();
-  return new Promise(function(resolve) {
-    var tx = db.transaction("blobs", "readwrite");
-    tx.objectStore("blobs").put(value, key);
-    tx.oncomplete = function() { resolve(); };
-    tx.onerror = function() { resolve(); };
-  });
-}
-
-/* ── Credential helpers (localStorage) ── */
+// Keep secrets in this tab's memory only. HTTP caches only see ciphertext.
 const _LS = "ics_";
-const _loadCreds = () => { try { return JSON.parse(localStorage.getItem(_LS + "creds")); } catch { return null; } };
-const _saveCreds = (c) => localStorage.setItem(_LS + "creds", JSON.stringify(c));
+let _credentials = null;
+const _loadCreds = () => _credentials;
+const _saveCreds = c => { _credentials = c; };
+async function _retireLegacyCache() {
+  for (const key of ["creds", "indexSha", "lastSubscribed"]) localStorage.removeItem(_LS + key);
+  if (!window.indexedDB) return;
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.deleteDatabase("ics_cache_v2");
+    req.onsuccess = resolve;
+    req.onblocked = () => reject(new Error("请关闭其他 iCourse 标签页后刷新，以清理旧版缓存。"));
+    req.onerror = () => reject(req.error);
+  });
+}
 const _loadSettings = () => { try { return JSON.parse(localStorage.getItem(_LS + "settings")) || {}; } catch { return {}; } };
 const _saveSettings = (s) => localStorage.setItem(_LS + "settings", JSON.stringify(s));
 /* Starred-course IDs are per-browser (localStorage). The school side
@@ -104,15 +69,15 @@ function _relativeTime(iso) {
 
 function _highlightSnippet(text, query, radius) {
   radius = radius || 60;
-  if (!text || !query) return "";
+  if (!text || !query) return [];
   const plain = ICS.render.plainSnippet(text, 99999);
   const idx = plain.toLowerCase().indexOf(query.toLowerCase());
-  if (idx === -1) return plain.slice(0, 120) + "...";
+  if (idx === -1) return [{text: plain.slice(0, 120), match: false}];
   const s = Math.max(0, idx - radius);
   const e = Math.min(plain.length, idx + query.length + radius);
   let snip = (s > 0 ? "..." : "") + plain.slice(s, e) + (e < plain.length ? "..." : "");
   const re = new RegExp("(" + query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "gi");
-  return snip.replace(re, "<mark>$1</mark>");
+  return snip.split(re).map((text, i) => ({ text, match: i % 2 === 1 }));
 }
 
 function _formatTimestamp(seconds) {
@@ -137,15 +102,13 @@ const _DETAIL_VIEW_LABEL = {
 
 /* ── Sharded loading helpers ── */
 async function _loadShard(owner, repo, entry, password, token, publicUrl) {
-  // Returns { bytes, downloaded: bool } — downloaded=true means we hit
-  // the network; false means IndexedDB cache hit (instant).
-  var cacheKey = "shard:" + entry.sha;
-  var cached = await _idbGet(cacheKey);
-  if (cached) return { bytes: cached, downloaded: false };
-
   var encBytes = publicUrl
     ? await ICS.github.fetchPublicShard(publicUrl, entry)
     : await ICS.github.fetchBlobBytes(owner, repo, entry.sha, token);
+  if (entry.size !== encBytes.byteLength ||
+      (!publicUrl && await ICS.github.sha256Hex(encBytes) !== entry.sha256)) {
+    throw new Error("课程分片校验失败，请稍后重试。");
+  }
   var gzipped = await ICS.crypto.decrypt(
     encBytes, password, ICS.crypto.NEW_ITERATIONS,
   );
@@ -154,9 +117,7 @@ async function _loadShard(owner, repo, entry, password, token, publicUrl) {
       "Shard '" + entry.name + "' decrypted to non-gzip bytes — wrong key?"
     );
   }
-  var dbBytes = await _gunzip(gzipped);
-  await _idbPut(cacheKey, dbBytes);
-  return { bytes: dbBytes, downloaded: true };
+  return _gunzip(gzipped);
 }
 
 async function _fetchAndDecryptIndex(manifest, owner, repo, password, token) {
@@ -173,61 +134,30 @@ async function _fetchAndDecryptIndex(manifest, owner, repo, password, token) {
 }
 
 async function _loadFromShardManifest(manifest, owner, repo, password, token, progress) {
-  // 0) Check if the full merged DB is already cached for this commit SHA.
-  //    If the data branch hasn't moved, we can skip ALL shard loading.
-  var mergedKey = "merged:" + (manifest.commitSha || manifest.index.sha);
-  var cachedMerged = await _idbGet(mergedKey);
-  if (cachedMerged) {
-    await ICS.db.initDB(cachedMerged);
-    return;
+  const index = await _fetchAndDecryptIndex(manifest, owner, repo, password, token);
+  const names = new Set(index.shards?.map(s => s.name));
+  if (index.version > 4 || !names.size || names.size !== index.shards.length ||
+      (index.version >= 4 && !names.has("meta-0000.db.gz.enc"))) {
+    throw new Error("课程索引不完整，请稍后重试。");
   }
-
-  // 1) Load index: check if index SHA matches cached → reuse decrypted JSON;
-  //    otherwise fetch + decrypt + cache for next time.
-  var cachedIndexSha = null;
-  try { cachedIndexSha = localStorage.getItem(_LS + "indexSha"); } catch (e) {}
-
-  var index = null;
-  if (manifest.index.sha === cachedIndexSha) {
-    index = await _idbGet("index:v2:" + manifest.index.sha);
-  }
-
-  if (!index) {
-    index = await _fetchAndDecryptIndex(
-      manifest, owner, repo, password, token,
-    );
-    await _idbPut("index:v2:" + manifest.index.sha, index);
-    try { localStorage.setItem(_LS + "indexSha", manifest.index.sha); } catch (e) {}
-  }
-
-  // 2) Pull every shard — skip cache hits, download only changed ones.
-  await ICS.db.initEmpty();
-  var total = (index.shards || []).length;
-  var downloaded = 0;
-  for (var i = 0; i < total; i++) {
-    var shardMeta = index.shards[i];
-    var entry = manifest.publicIndex
-      ? { ...shardMeta, sha: shardMeta.sha256 }
-      : manifest.shards.find(function (s) { return s.name === shardMeta.name; });
-    if (!entry) {
-      console.warn("Shard listed in index but missing from tree:", shardMeta.name);
-      continue;
-    }
-    var result = await _loadShard(owner, repo, entry, password, token, manifest.publicIndex?.url);
-    if (result.downloaded) {
-      downloaded++;
-      if (progress) progress(downloaded, total, shardMeta.name);
-    }
-    await ICS.db.attachShard(result.bytes);
-  }
-  if (progress && downloaded === 0) progress(0, total, "");
-
-  // 3) Cache the merged DB in IndexedDB so next load with the same commit
-  //    SHA skips EVERYTHING — no index fetch, no shard iteration, no merge.
+  const entries = index.shards.map(meta => {
+    if (manifest.publicIndex) return meta;
+    const file = manifest.shards.find(s => s.name === meta.name);
+    if (!file) throw new Error("课程分片缺失，请稍后重试。");
+    return { ...meta, sha: file.sha };
+  });
   try {
-    var merged = ICS.db.exportDB();
-    await _idbPut(mergedKey, merged);
-  } catch (e) { /* non-critical — silently skip */ }
+    await ICS.db.initEmpty();
+    for (const [i, entry] of entries.entries()) {
+      if (progress) progress(i + 1, entries.length, entry.name);
+      await ICS.db.attachShard(await _loadShard(owner, repo, entry, password, token,
+        manifest.publicIndex?.url));
+    }
+    ICS.db.finishLoad(index);
+  } catch (error) {
+    ICS.db.discardLoad();
+    throw error;
+  }
 }
 
 async function _loadFromLegacyBlob(manifest, owner, repo, secrets, token) {
@@ -273,7 +203,7 @@ document.addEventListener("alpine:init", () => {
     searchPage: 1, searchHasMore: false,
     searchDomains: { summary: true, transcript: true, ocr: true },
     commitSha: null,
-    setup: { token: "", stuid: "", uispsw: "" },
+    setup: { token: "", stuid: "", uispsw: "", dataKey: "" },
     setupError: "", setupTesting: false,
     settingsForm: {}, showSecrets: {},
     exportDialogOpen: false, exportSelection: {}, exportingPdf: false,
@@ -297,11 +227,14 @@ document.addEventListener("alpine:init", () => {
     _subsSubscribedCache: [], _subsSingleRunCache: [], _subsDeptCache: [],
     _subsFilterTimer: null, _deptFilterTimer: null,
     subsSaving: false, subsError: "",
+    subscriptionRevision: null, pendingSubscription: null,
     singleRunTriggering: false,
     /* Per-browser pinned-courses set, lazily synced to localStorage. */
     starred: _loadStarred(),
 
     async init() {
+      try { await _retireLegacyCache(); }
+      catch (err) { this.view = "error"; this.error = err.message; return; }
       const detected = ICS.github.detectRepo();
       const s = _loadSettings();
       this.repoOwner = s.owner || (detected?.owner ?? "");
@@ -330,12 +263,7 @@ document.addEventListener("alpine:init", () => {
           await _loadFromShardManifest(
             manifest, this.repoOwner, this.repoName, pw, creds.token,
             function (i, n, name) {
-              if (i === 0) {
-                self.loadingMsg = "All " + n + " shards unchanged — instant load.";
-              } else {
-                self.loadingMsg = "Downloading shard " + i + "/" + n
-                  + " (" + name + ")...";
-              }
+              self.loadingMsg = "Downloading shard " + i + "/" + n + " (" + name + ")...";
             },
           );
         } else {
@@ -745,7 +673,9 @@ document.addEventListener("alpine:init", () => {
 
     async refresh() {
       const c = _loadCreds();
-      if (c) { await this._loadDB(c); this._toast("Refreshed", "success"); }
+      if (!c) return this.init();
+      await this._loadDB(c);
+      if (!this.error) this._toast("Refreshed", "success");
     },
 
     async testAndSave() {
@@ -789,19 +719,16 @@ document.addEventListener("alpine:init", () => {
       const c = _loadCreds();
       if (c) await this._loadDB(c);
     },
-    clearAllData() {
-      if (!confirm("Clear all saved credentials?")) return;
-      localStorage.removeItem(_LS + "creds");
-      localStorage.removeItem(_LS + "settings");
-      // Close the cached connection before deleting — Chrome/Firefox block
-      // deleteDatabase indefinitely while any handle is still open.
-      if (_idbPromise) {
-        _idbPromise.then(function(db) { try { db.close(); } catch (e) {} });
-        _idbPromise = null;
-      }
-      indexedDB.deleteDatabase(_idbName);
+    async clearAllData() {
+      if (!confirm("清除当前登录和本机课程缓存？")) return;
+      _saveCreds(null);
+      ICS.db.close();
       this.view = "setup";
-      this.setup = { token: "", stuid: "", uispsw: "" };
+      this.setup = { token: "", stuid: "", uispsw: "", dataKey: "" };
+      this.settingsForm = {};
+      localStorage.removeItem(_LS + "settings");
+      try { await _retireLegacyCache(); }
+      finally { window.location.reload(); }
     },
 
     // ── Subscriptions editor (three-column) ──────────────────────────
@@ -832,28 +759,16 @@ document.addEventListener("alpine:init", () => {
       this._subsDeptCache = [];
       this.subsError = "";
 
-      // Load subscription (localStorage → meta table fallback)
-      this.subscribedIds = [];
-      try {
-        var cached = JSON.parse(
-          localStorage.getItem(_LS + "lastSubscribed") || "null"
-        );
-        if (Array.isArray(cached)) this.subscribedIds = cached.map(String);
-      } catch {}
-      if (!this.subscribedIds.length) {
-        try { var metaRaw = ICS.db.getMeta("course_ids"); } catch (e) { metaRaw = null; }
-        if (metaRaw) {
-          this.subscribedIds = metaRaw.split(",")
-            .map(function (s) { return s.trim(); })
-            .filter(Boolean);
-          try {
-            localStorage.setItem(
-              _LS + "lastSubscribed",
-              JSON.stringify(this.subscribedIds),
-            );
-          } catch {}
-        }
-      }
+      const raw = ICS.db.getMeta("course_ids") ?? ICS.db.getMeta("subscribed_course_ids") ?? "";
+      const remote = raw.split(",").map(s => s.trim()).filter(Boolean);
+      const scope = [this.repoOwner, this.repoName, this.dataBranch].join("/");
+      const pending = this.pendingSubscription;
+      this.subscribedIds = pending?.scope === scope && pending.base === raw
+        ? pending.ids.slice() : remote;
+      const creds = _loadCreds();
+      this.subscriptionRevision = creds?.token
+        ? ICS.github.subscriptionVersion(this.repoOwner, this.repoName, creds.token).catch(() => null)
+        : null;
       this._refreshSubscribedCache();
       this._refreshSingleRunCache();
       this._refreshDeptCache();
@@ -1003,19 +918,32 @@ document.addEventListener("alpine:init", () => {
       this.subsSaving = true;
       this.subsError = "";
       try {
+        const snapshot = this.subscribedIds.slice();
+        const scope = [this.repoOwner, this.repoName, this.dataBranch].join("/");
+        const base = ICS.db.getMeta("course_ids") ?? ICS.db.getMeta("subscribed_course_ids") ?? "";
+        const version = await this.subscriptionRevision;
+        if (!version) throw new Error("无法核对订阅版本，请重新打开订阅页并检查 PAT 权限。");
+        const syncedAt = Date.parse(ICS.db.getMeta("last_full_scan"));
+        if (Date.parse(version) > syncedAt && this.pendingSubscription?.version !== version) {
+          throw new Error("订阅已在其他设备更新，课程库尚未同步。请等下一轮完整检查后刷新。");
+        }
+        if (scope !== [this.repoOwner, this.repoName, this.dataBranch].join("/")) {
+          throw new Error("仓库已切换，请重新打开订阅页。");
+        }
+        const message = "将覆盖 GitHub 中的全部订阅。上次修改：" + version +
+          "。请确认完整课程列表：" + (snapshot.join(", ") || "清空全部订阅");
+        if (!confirm(message)) return;
         var written = await ICS.github.setCourseIdsSecret(
-          this.repoOwner, this.repoName, creds.token, this.subscribedIds,
+          this.repoOwner, this.repoName, creds.token, snapshot, version,
         );
+        this.subscriptionRevision = ICS.github.subscriptionVersion(
+          this.repoOwner, this.repoName, creds.token).catch(() => null);
+        this.pendingSubscription = {scope, base, ids: snapshot, version: await this.subscriptionRevision};
         this._toast(
           "已保存 " + written.split(",").filter(Boolean).length + " 门课到 COURSE_IDS secret",
           "success",
         );
-        try {
-          localStorage.setItem(
-            _LS + "lastSubscribed",
-            JSON.stringify(this.subscribedIds),
-          );
-        } catch {}
+
       } catch (e) {
         this.subsError = e?.message || "保存失败";
       } finally {

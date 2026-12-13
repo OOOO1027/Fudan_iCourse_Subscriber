@@ -44,8 +44,8 @@ fetch)
   ;;
 push)
   if [ ! -f "$dir/.ready" ]; then
-    echo "The board store was not fetched; nothing to push."
-    exit 0
+    echo "::error::Board store unavailable; database progress is preserved."
+    exit 1
   fi
   parent=$(cat "$dir/.ready")
   export GIT_DIR="$repo" GIT_INDEX_FILE="$repo/boards.index"
@@ -77,7 +77,16 @@ push)
   else
     commit=$(git commit-tree "$tree" -m "chore: add encrypted board pages")
   fi
-  git push --quiet origin "$commit:refs/heads/boards"
+  for attempt in 1 2 3; do
+    if git push --quiet origin "$commit:refs/heads/boards"; then
+      break
+    fi
+    if [ "$attempt" -eq 3 ]; then
+      echo "::error::Board upload failed; check the board branch before backfill."
+      exit 1
+    fi
+    sleep $((attempt * 10))
+  done
   echo "$commit" > "$dir/.ready"
   echo "Pushed board pages."
   ;;

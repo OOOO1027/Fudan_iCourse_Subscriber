@@ -159,12 +159,13 @@ jobs:
         id: encrypt-oneoff-db
         if: always()
         env:
+          COURSE_IDS: ${{ inputs.course_ids }}
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
         run: |
           if [ -f "$RUNNER_TEMP/oneoff.db" ]; then
             python scripts/oneoff_bundle.py encrypt-db "$RUNNER_TEMP/oneoff.db" "$RUNNER_TEMP/oneoff-cache/oneoff.db.enc"
-            python scripts/oneoff_bundle.py status "$RUNNER_TEMP/oneoff.db" "${{ inputs.course_ids }}"
+            python scripts/oneoff_bundle.py status "$RUNNER_TEMP/oneoff.db" "$COURSE_IDS"
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -193,13 +194,14 @@ jobs:
       - name: Export PDFs and seal bundle
         if: always()
         env:
+          COURSE_IDS: ${{ inputs.course_ids }}
           PUBKEY_B64: ${{ inputs.pubkey_b64 }}
         run: |
           if [ -f "$RUNNER_TEMP/oneoff.db" ]; then
             mkdir -p "$RUNNER_TEMP/pdfs"
             "$RUNNER_TEMP/pdf-venv/bin/python" scripts/export_course.py \
               --db "$RUNNER_TEMP/oneoff.db" \
-              --course-id "${{ inputs.course_ids }}" \
+              --course-id "$COURSE_IDS" \
               --pdf \
               --output-dir "$RUNNER_TEMP/pdfs"
             if [ -n "$(ls -A "$RUNNER_TEMP/pdfs" 2>/dev/null)" ]; then

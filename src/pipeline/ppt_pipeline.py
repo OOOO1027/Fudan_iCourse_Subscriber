@@ -171,7 +171,8 @@ class PPTPipeline:
         # Stage 1 — register pending rows from the current PPT list.
         # Prefetch may already have been scheduled by the previous lecture;
         # ``schedule`` is idempotent so this is safe either way.
-        self._scheduler.image_cache.schedule(client, course_id, sub_id)
+        completed = self._db.prepare_ppt_retry(sub_id) if sub_id not in self._prefetched_ocr else {}
+        self._scheduler.image_cache.schedule(client, course_id, sub_id, completed)
         ppt_items, images = self._scheduler.image_cache.wait(sub_id)
 
         inserted = 0
@@ -238,7 +239,7 @@ class PPTPipeline:
         # CPU contention with ASR (the caller runs ASR between submit
         # and drain).
         keep_images: dict[int, bytes] = {
-            pn: img for pn, img in images.items() if pn not in dropped_pages
+            pn: images[pn] for pn in page_at_index if pn not in dropped_pages
         }
         futures: list[Future] = []
         if not defer_ocr:
@@ -276,7 +277,8 @@ class PPTPipeline:
         real ``submit()`` call in Phase B of the next lecture handles that.
         """
         sub_id = str(sub_id)
-        self._scheduler.image_cache.schedule(client, course_id, sub_id)
+        completed = self._db.prepare_ppt_retry(sub_id) if sub_id not in self._prefetched_ocr else {}
+        self._scheduler.image_cache.schedule(client, course_id, sub_id, completed)
         ppt_items, images = self._scheduler.image_cache.wait(sub_id)
 
         if ppt_items:
@@ -315,7 +317,7 @@ class PPTPipeline:
 
         # Submit OCR — store futures so submit() can drain them if they
         # haven't completed by the time the next lecture starts.
-        ocr_pages = {pn: img for pn, img in images.items() if pn not in dropped}
+        ocr_pages = {pn: images[pn] for pn in indices if pn not in dropped}
         if self._reporter and ocr_pages:
             self._reporter.ocr_progress_start(sub_id, len(ocr_pages))
         futures = [

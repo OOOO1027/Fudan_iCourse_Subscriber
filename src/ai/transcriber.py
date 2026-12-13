@@ -26,7 +26,6 @@ import time
 from typing import Callable, Optional
 
 import numpy as np
-import sherpa_onnx
 
 from src.runtime import config
 
@@ -234,6 +233,7 @@ class Transcriber:
                 f"silero_vad.onnx not found at '{vad_path}'. Download from "
                 f"https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models"
             )
+        import sherpa_onnx
         self._vad_config = sherpa_onnx.VadModelConfig()
         self._vad_config.silero_vad.model = vad_path
         # VAD tuned to feed the recognizer longer chunks.  Past defaults
@@ -271,6 +271,7 @@ class Transcriber:
         if not os.path.isfile(tokens_path):
             raise FileNotFoundError(f"tokens.txt missing in {self._model_dir}")
         print(f"[Transcriber] Loading FireRed ASR2 CTC from {model_path}...")
+        import sherpa_onnx
         return sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(
             model=model_path,
             tokens=tokens_path,
@@ -286,6 +287,7 @@ class Transcriber:
         if not os.path.isfile(tokens_path):
             raise FileNotFoundError(f"tokens.txt missing in {self._model_dir}")
         print(f"[Transcriber] Loading SenseVoice from {model_path}...")
+        import sherpa_onnx
         return sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=model_path,
             tokens=tokens_path,
@@ -314,6 +316,7 @@ class Transcriber:
         if not os.path.isfile(tokens_path):
             raise FileNotFoundError(f"tokens.txt missing in {self._model_dir}")
         print(f"[Transcriber] Loading Zipformer from {self._model_dir}...")
+        import sherpa_onnx
         return sherpa_onnx.OfflineRecognizer.from_transducer(
             encoder=enc, decoder=dec, joiner=joi,
             tokens=tokens_path,
@@ -323,6 +326,7 @@ class Transcriber:
 
     def _reset_vad(self):
         """Re-create VAD to reset internal counters (prevents INT32 overflow)."""
+        import sherpa_onnx
         self._vad = sherpa_onnx.VoiceActivityDetector(
             self._vad_config, buffer_size_in_seconds=120
         )
@@ -565,24 +569,13 @@ class Transcriber:
             )
 
         rc = return_code_fn()
-        if rc not in (0, -9, None):
-            stderr_text = stderr_output.decode(errors="replace")
-            if "does not contain any stream" in stderr_text:
-                raise NoAudioStreamError(
-                    f"ffmpeg found no audio stream (video-only file).\n"
-                    f"stderr (last 500 chars):\n{stderr_text[-500:]}"
-                )
-            raise RuntimeError(
-                f"ffmpeg exited with code {rc}.\n"
-                f"stderr (last 500 chars):\n{stderr_text[-500:]}"
-            )
+        if rc not in (0, None):
+            if b"does not contain any stream" in stderr_output:
+                raise NoAudioStreamError("ffmpeg found no audio stream")
+            raise RuntimeError(f"ffmpeg exited with code {rc}")
 
         if total_bytes == 0:
-            stderr_text = stderr_output.decode(errors="replace")[-500:]
-            raise RuntimeError(
-                f"ffmpeg produced no audio output (0 bytes received).\n"
-                f"stderr (last 500 chars):\n{stderr_text}"
-            )
+            raise RuntimeError("ffmpeg produced no audio output")
 
         speed_kbps = (total_bytes / 1024) / elapsed if elapsed > 0 else 0
         transcript = " ".join(s["text"] for s in segments)
@@ -650,11 +643,9 @@ class Transcriber:
         t_wait = time.time()
         while not os.path.exists(audio_path):
             if ffmpeg_proc.poll() is not None:
-                stderr_text = b"".join(stderr_chunks).decode(errors="replace")[-500:]
-                raise RuntimeError(
-                    f"ffmpeg exited (rc={ffmpeg_proc.returncode}) before "
-                    f"writing audio file {audio_path}.\nstderr:\n{stderr_text}"
-                )
+                if b"does not contain any stream" in b"".join(stderr_chunks):
+                    raise NoAudioStreamError("ffmpeg found no audio stream")
+                raise RuntimeError(f"ffmpeg exited (rc={ffmpeg_proc.returncode}) before writing audio")
             if time.time() - t_wait > 60:
                 raise TimeoutError(
                     f"ffmpeg did not create {audio_path} within 60 s"
@@ -681,6 +672,11 @@ class Transcriber:
                 wait_on_empty_sec=0.1,
                 label="tail",
             )
+            if ffmpeg_proc.poll() != 0 or (
+                    self._media_duration and self._last_duration < 0.9 * self._media_duration):
+                raise IncompleteAudioError("Incomplete audio stream",
+                                           actual_duration=self._last_duration,
+                                           expected_duration=self._media_duration or 0)
             if not segments:
                 transcript, segments = self._transcribe_pcm_file_without_vad(
                     audio_path,

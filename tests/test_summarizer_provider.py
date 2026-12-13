@@ -301,6 +301,10 @@ class MergePptPagesTests(unittest.TestCase):
                     {"page_num": 2, "created_sec": 20, "pptimgurl": "u2"},
                 ],
             )
+            base_path = str(Path(tmp) / "base.db")
+            baseline = Database(base_path)
+            remote_db.conn.backup(baseline.conn)
+            baseline.conn.close()
             remote_db.update_ppt_page("720314", 2, "remote-done", "done")
             remote_db.conn.close()
 
@@ -318,7 +322,7 @@ class MergePptPagesTests(unittest.TestCase):
             local_db.update_ppt_page("720314", 2, "should-not-overwrite", "invalid")
             local_db.conn.close()
 
-            merge_db.merge(local_path, remote_path)
+            merge_db.merge(local_path, remote_path, base_path=base_path)
 
             merged = Database(remote_path)
             done = {p["page_num"]: p["text"] for p in merged.get_done_ppt_pages("720314")}

@@ -11,7 +11,10 @@ import threading
 from dataclasses import dataclass
 
 from PIL import Image
-from rapidocr_onnxruntime import RapidOCR
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from rapidocr_onnxruntime import RapidOCR
 
 _lock = threading.Lock()
 _engine: RapidOCR | None = None
@@ -22,6 +25,7 @@ def _get_engine() -> RapidOCR:
     if _engine is None:
         with _lock:
             if _engine is None:
+                from rapidocr_onnxruntime import RapidOCR
                 _engine = RapidOCR()
     return _engine
 
@@ -36,7 +40,7 @@ class OCRBlock:
 def ocr_image(image_bytes: bytes) -> list[OCRBlock]:
     """Run OCR on raw image bytes. Returns list of recognized blocks.
 
-    Returns [] on any decode/engine failure (never raises for normal failures).
+    Empty results are distinct from retryable decode and engine errors.
     """
     try:
         img = Image.open(io.BytesIO(image_bytes))
@@ -45,15 +49,13 @@ def ocr_image(image_bytes: bytes) -> list[OCRBlock]:
         import numpy as np
         arr = np.array(img)
     except Exception as e:
-        print(f"[OCR] image decode failed: {type(e).__name__}: {e}")
-        return []
+        raise RuntimeError("OCR image decode failed") from e
 
     engine = _get_engine()
     try:
         result, _elapsed = engine(arr)
     except Exception as e:
-        print(f"[OCR] engine call failed: {type(e).__name__}: {e}")
-        return []
+        raise RuntimeError("OCR engine call failed") from e
 
     if not result:
         return []

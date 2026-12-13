@@ -35,13 +35,29 @@ jobs:
         with:
           ref: ${{ inputs.branch || github.ref }}
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test frontend before publishing
+        run: |
+          node scripts/test_github_reads.js
+          node scripts/test_frontend_render.js
+          node scripts/test_frontend_state.js
+
+      - name: Bundle pinned scripts and validate JavaScript
+        run: |
+          python3 scripts/package_frontend.py "$RUNNER_TEMP/frontend"
+          for file in "$RUNNER_TEMP"/frontend/{js,vendor/*}/*.js; do
+            node --check "$file"
+          done
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: ./frontend
+          path: ${{ runner.temp }}/frontend
 
       - name: Deploy to GitHub Pages
         id: deployment

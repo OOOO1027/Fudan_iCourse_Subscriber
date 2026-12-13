@@ -15,6 +15,9 @@ Anything more interesting belongs in one of ``src/*`` modules.
 """
 
 import datetime
+import json
+from collections import Counter
+from zoneinfo import ZoneInfo
 import os
 import time
 import traceback
@@ -25,7 +28,6 @@ from src.api.emailer import Emailer
 from src.api.icourse import ICourseClient
 from src.pipeline.lecture_selection import (
     lecture_needs_processing,
-    promote_hidden_playbacks,
     should_skip_lecture,
 )
 from src.pipeline.board_stage import BoardStage
@@ -91,7 +93,7 @@ def _check_session(client: ICourseClient) -> None:
 
 
 def _enumerate_lectures(client: ICourseClient, db: Database,
-                        reporter: Reporter) -> list[tuple[str, str, dict]]:
+                        reporter: Reporter, audit=None) -> list[tuple[str, str, dict]]:
     """Sync, fast: list every (course_id, course_title, lecture) we'll
     process this run.  Done up-front so the prefetch loop can see across
     course boundaries when picking the "next" lecture."""
@@ -110,19 +112,14 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
             )
             db.upsert_course(course_id, course_title, teacher)
 
-            # School system sometimes lists duplicate lectures; dedup the
-            # raw list so the same logic produces the same outcome each run.
-            seen_sub_titles: set[str] = set()
-            deduped = []
+            # Same title can represent different recordings. Prefer the playable
+            # entry only when the platform returns the very same ID twice.
+            by_id = {}
             for lec in lectures:
-                title = lec.get("sub_title", "")
-                if title and title in seen_sub_titles:
-                    reporter.course_dedup_skip(title, lec["sub_id"])
-                    continue
-                if title:
-                    seen_sub_titles.add(title)
-                deduped.append(lec)
-            lectures = deduped
+                sid = str(lec["sub_id"])
+                if sid not in by_id or lec.get("has_playback"):
+                    by_id[sid] = lec
+            lectures = list(by_id.values())
 
             if config.SKIP_EVENING_COURSE_IDS and str(course_id) in config.SKIP_EVENING_COURSE_IDS:
                 kept_lectures = []
@@ -144,49 +141,20 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                 )
                 lectures = kept_lectures
 
-            def _has_hidden_video(sub_id: str) -> bool:
-                try:
-                    return bool(client.get_video_url(course_id, sub_id))
-                except Exception as e:
-                    print(
-                        f"  [HiddenPlayback] Probe failed for {sub_id}: "
-                        f"{type(e).__name__}: {e}",
-                        flush=True,
-                    )
-                    return False
-
-            lectures, hidden_playback_count = promote_hidden_playbacks(
-                lectures, _has_hidden_video,
-            )
-            if hidden_playback_count:
-                print(
-                    f"  [HiddenPlayback] Promoted {hidden_playback_count} "
-                    "lecture(s) with deep video URLs.",
-                    flush=True,
-                )
-
             known_processed = db.get_processed_sub_ids(course_id)
-            new_lectures = [
-                lec for lec in lectures
-                if lecture_needs_processing(
-                    lec, db.get_lecture(str(lec["sub_id"])), known_processed,
-                )
-            ]
-            unprocessed = db.get_unprocessed_lectures(course_id)
-            new_ids = {str(lec["sub_id"]) for lec in new_lectures}
-            retry_only = [
-                {"sub_id": u["sub_id"], "sub_title": u["sub_title"],
-                 "date": u["date"]}
-                for u in unprocessed
-                if u["sub_id"] not in new_ids
-                and not should_skip_lecture(
-                    course_id, u, config.SKIP_EVENING_COURSE_IDS,
-                )
-            ]
-            new_lectures.extend(retry_only)
+            new_lectures = []
+            for lec in lectures:
+                sid = str(lec["sub_id"])
+                existing = db.get_lecture(sid)
+                if not lec.get("has_playback"):
+                    if existing and not existing.get("summary"):
+                        db.mark_source(sid, "pending_release")
+                    continue
+                if existing and existing.get("source_state") == "pending_release":
+                    lec = dict(lec, force_retry=True)
+                if lecture_needs_processing(lec, existing, known_processed):
+                    new_lectures.append(lec)
             reporter.course_new_count(len(new_lectures))
-            if not new_lectures:
-                continue
 
             for lecture in new_lectures:
                 sub_id = str(lecture["sub_id"])
@@ -196,9 +164,14 @@ def _enumerate_lectures(client: ICourseClient, db: Database,
                     lecture.get("date", ""),
                 )
                 out.append((course_id, course_title, lecture))
-        except Exception:
+            if audit is not None:
+                audit[course_id] = [str(l["sub_id"]) for l in lectures if l.get("has_playback")]
+                reporter.info(f"  Waiting for release: {len(lectures) - len(audit[course_id])}")
+        except AuthenticationActionRequired:
+            raise
+        except Exception as exc:
             reporter.course_enumeration_error(course_id)
-            traceback.print_exc()
+            reporter.info(f"::warning::Coverage incomplete: {type(exc).__name__}")
     return out
 
 
@@ -218,7 +191,9 @@ def _drive_lectures(client: ICourseClient, db: Database,
         return
 
     first_course, _, first_lec = all_lectures[0]
-    scheduler.prefetch_lecture(client, first_course, str(first_lec["sub_id"]))
+    first_sid = str(first_lec["sub_id"])
+    if not (db.get_lecture(first_sid) or {}).get("transcript"):
+        scheduler.prefetch_lecture(client, first_course, first_sid)
 
     runner = LectureRunner(
         client, db, scheduler, transcriber, summarizer, reporter, boards,
@@ -229,7 +204,9 @@ def _drive_lectures(client: ICourseClient, db: Database,
         next_info: tuple[str, str] | None = None
         if i + 1 < len(all_lectures):
             next_course, _, next_lec = all_lectures[i + 1]
-            next_info = (next_course, str(next_lec["sub_id"]))
+            next_sid = str(next_lec["sub_id"])
+            if not (db.get_lecture(next_sid) or {}).get("transcript"):
+                next_info = (next_course, next_sid)
 
         _check_session(client)
         try:
@@ -244,9 +221,12 @@ def _drive_lectures(client: ICourseClient, db: Database,
                     "date": lecture.get("date", ""),
                     "summary": summary,
                 })
-        except Exception:
+        except Exception as exc:
             reporter.lecture_error(sub_id)
-            traceback.print_exc()
+            current = db.get_lecture(sub_id)
+            if not current.get("retry_at") or current["retry_at"] <= time.time():
+                db.defer(sub_id, "pipeline", stage="pipeline")
+            reporter.info(f"::warning::Lecture deferred: {type(exc).__name__}")
         finally:
             # Belt-and-braces: drop any lingering prefetch entry for this
             # lecture so we don't leak bytes if the runner crashed before
@@ -273,9 +253,10 @@ def _upgrade_lite_summaries(
     from src.ai import bucketer
     from src.pipeline.board_stage import is_lite_model
 
+    protected = set(config.BOARD_COURSE_IDS) | set(os.getenv("BOARD_PROTECTED_IDS", "").split(","))
     non_board_ids = [
         cid for cid in config.COURSE_IDS
-        if not (boards is not None and boards.wants(cid))
+        if cid not in protected and not (boards is not None and boards.wants(cid))
     ]
     candidates = db.get_lite_summary_lectures(non_board_ids, limit=limit)
     if not candidates:
@@ -287,12 +268,14 @@ def _upgrade_lite_summaries(
         sub_id = str(row["sub_id"])
         course_title = row.get("course_title") or row["course_id"]
         sub_title = row.get("sub_title") or sub_id
+        if "### 板书记录" in (row.get("summary") or ""):
+            continue
         old_model = row.get("summary_model") or ""
         old_len = len(row.get("summary") or "")
         reporter.resummarize_one(course_title, sub_title)
         try:
             kept_pages = db.get_done_ppt_pages(sub_id)
-            prompt_text, mode = bucketer.assemble(row["transcript"], None, kept_pages)
+            prompt_text, mode = bucketer.assemble(row["transcript"], json.loads(row.get("segments_json") or "null"), kept_pages)
             reporter.info(
                 f"    [Resummarize] {sub_id}: mode={mode}, prompt={len(prompt_text)} chars"
             )
@@ -318,6 +301,10 @@ def _upgrade_lite_summaries(
 def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
                 email_items: list) -> None:
     """Append any previously-processed-but-unsent lectures, then send."""
+    if not emailer:
+        return
+    for item in email_items:
+        item["summary"] = db.get_lecture(item["sub_id"])["summary"]
     unsent = db.get_unsent_lectures()
     if unsent:
         seen_sub_ids = {item["sub_id"] for item in email_items}
@@ -346,7 +333,7 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
 
 
 def _crawl_semester_catalog(client: ICourseClient, db: Database,
-                            reporter: Reporter) -> None:
+                            reporter: Reporter) -> bool | None:
     """Auto-discover every available semester and refresh ``all_courses``.
 
     Walks every page of get-course-list for each discovered term and
@@ -368,6 +355,7 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
     reporter.info(f"Found {len(terms)} semester(s): "
                   f"{', '.join(t['name'] for t in terms)}")
 
+    complete = True
     for term_info in terms:
         code = term_info["code"]
         name = term_info["name"]
@@ -377,8 +365,9 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
         try:
             _check_session(client)
             rows = client.list_semester_courses(code)
-            if not rows:
-                reporter.info(f"  Term {name}: API returned 0 courses, skipping.")
+            if not rows or len(rows) < int(expected or 0):
+                complete = False
+                reporter.info(f"  Term {name}: incomplete catalog, keeping existing rows.")
                 continue
             # Pass the human-readable term name (not the API code) to the
             # DB so the frontend displays "2025-20262" instead of "25".
@@ -387,11 +376,69 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
                 name, len(rows), deleted, upserted, time.time() - t0,
             )
         except Exception as e:
+            complete = False
             reporter.crawl_courses_failed(name, e)
+            continue
         reporter.info(f"  ({code}) → {expected} API courses, "
                       f"{len(rows)} fetched")
 
     reporter.info("Semester catalog crawl complete.")
+    return complete
+
+
+def _report_coverage(db, audit, queued, completed, model_stats=None):
+    """Account for every advertised replay, including those currently cooling down."""
+    missing = set(config.COURSE_IDS) - set(audit)
+    lines = [f"Scanned {len(audit)}/{len(set(config.COURSE_IDS))} courses; "
+             f"queued {queued}; summarized {completed}."]
+    failed = bool(missing)
+    block_alerts = []
+    for cid, ids in audit.items():
+        states = Counter()
+        for sid in ids:
+            row = db.get_lecture(sid) or {}
+            if row.get("error_stage"):
+                states[row.get("source_state") or "failed"] += 1
+            elif row.get("summary") and row.get("processed_at"):
+                states[row.get("source_state") or "complete"] += 1
+            else:
+                states["pending"] += 1
+        if states["complete"] != len(ids):
+            print(f"::warning::Course {cid} has outstanding material: {dict(states)}")
+        failed |= any(key not in ("complete", "ppt_only", "not_open", "no_url",
+                                  "ocr_partial", "empty_material") for key in states)
+        if os.getenv("ICOURSE_SCAN") == "full":
+            key = "blocked:" + str(cid)
+            if len(ids) >= 2 and states["no_url"] == len(ids):
+                signature = ",".join(sorted(ids))
+                if db.read_meta(key) != signature:
+                    block_alerts.append(cid)
+                    db.write_meta(key, signature)
+            elif ids and db.read_meta(key):
+                db.write_meta(key, "")
+        lines.append(f"Course {cid}: {len(ids)} advertised, {dict(states)}")
+    if isinstance(model_stats, dict):
+        for model, stats in model_stats.items():
+            lines.append(f"Model {model}: {stats}")
+    if block_alerts:
+        failed = True
+        lines.append(f"New whole-course playback block: {len(block_alerts)} course(s); daily retries continue.")
+    if missing:
+        lines.append(f"Failed course scans: {len(missing)}")
+    if audit and not missing and os.getenv("ICOURSE_SCAN") == "full":
+        db.write_meta("last_full_scan", datetime.datetime.now(datetime.timezone.utc).isoformat())
+    print("\n".join(lines), flush=True)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+            out.write("### iCourse coverage\n\n" + "\n".join("- " + line for line in lines) + "\n")
+    return failed
+
+
+def _checkpoint(db):
+    db.conn.close()
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print("persist=true", file=out)
 
 
 def run():
@@ -423,11 +470,13 @@ def run():
     # Refresh the semester catalog: run on the 5th and 25th of each month,
     # or immediately if the database has no catalog data yet.
     has_catalog = db.has_all_courses()
-    today = datetime.datetime.now().day
+    today = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).date()
     if config.SKIP_CATALOG_CRAWL:
         reporter.info("Skipping catalog crawl (SKIP_CATALOG_CRAWL enabled).")
-    elif not config.COURSE_IDS or not has_catalog or today in (5, 25):
-        _crawl_semester_catalog(client, db, reporter)
+    elif (not config.COURSE_IDS or not has_catalog or
+          (today.day in (5, 25) and db.read_meta("catalog_date") != today.isoformat())):
+        if _crawl_semester_catalog(client, db, reporter):
+            db.write_meta("catalog_date", today.isoformat())
     else:
         reporter.info("Skipping catalog crawl (has data, not the 5th or 25th).")
 
@@ -435,20 +484,23 @@ def run():
         # Crawl-only mode: nothing to process, just persist + exit.
         queries = [q.strip() for q in os.environ.get("CATALOG_QUERY", "").split(",") if q.strip()]
         if queries:
-            import json
             for row in db.list_all_courses():
                 if any(q in (row.get("title") or "") for q in queries):
                     print("[CatalogMatch] " + json.dumps(row, ensure_ascii=False), flush=True)
         reporter.info("\n[Crawl-only mode] No COURSE_IDS — skipping lectures.")
         reporter.run_footer()
+        _checkpoint(db)
         return
 
     scheduler = Scheduler(reporter=reporter)
     # Board pages for the courses in BOARD_COURSE_IDS; None when that is empty.
     boards = BoardStage.from_env(reporter.info)
+    if config.BOARD_COURSE_IDS and boards is None:
+        reporter.info("::warning::Board stage unavailable; existing board notes are protected.")
 
     try:
-        all_lectures = _enumerate_lectures(client, db, reporter)
+        audit = {}
+        all_lectures = _enumerate_lectures(client, db, reporter, audit)
         _drive_lectures(
             client, db, scheduler, transcriber, summarizer, reporter,
             all_lectures, email_items, boards,
@@ -462,8 +514,15 @@ def run():
     if boards is not None:
         boards.backfill(client, db, summarizer, _check_session)
 
+    failed = _report_coverage(db, audit, len(all_lectures), len(email_items),
+                              getattr(summarizer, "stats", None))
+    if email_items:
+        db.write_meta("last_new_summary", datetime.datetime.now(datetime.timezone.utc).isoformat())
     _send_email(emailer, db, reporter, email_items)
+    _checkpoint(db)
     reporter.run_footer()
+    if failed:
+        raise SystemExit("Incomplete course scan or processing error. See coverage summary.")
 
 
 if __name__ == "__main__":

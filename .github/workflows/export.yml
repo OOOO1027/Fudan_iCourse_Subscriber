@@ -86,6 +86,7 @@ jobs:
 
       - name: Decode database
         env:
+          ICOURSE_DATA_KEY: ${{ secrets.ICOURSE_DATA_KEY }}
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}

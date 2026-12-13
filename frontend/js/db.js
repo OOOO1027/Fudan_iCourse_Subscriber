@@ -11,8 +11,35 @@
 
 window.ICS = window.ICS || {};
 
-const _SQL_CDN = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.12.0";
+const _SQL_CDN = document.querySelector('script[src$="/sql-wasm.js"]')?.src
+  .replace(/\/sql-wasm\.js$/, "") || "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.12.0";
 let _db = null;
+let _staging = null;
+
+function _discardLoad() {
+  if (_staging) _staging.close();
+  _staging = null;
+}
+
+function _finishLoad(index) {
+  if (!_staging) throw new Error("没有待加载的课程数据。");
+  if (_staging.exec("PRAGMA foreign_key_check").length) throw new Error("课程关联不完整。");
+  if (index.version === 4) {
+    const expected = index.shards.flatMap(s => s.course_ids || []).map(String).sort();
+    const rows = _staging.exec("SELECT course_id FROM courses")[0]?.values || [];
+    const actual = rows.map(r => String(r[0])).sort();
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) throw new Error("课程清单不一致。");
+  }
+  if (_db) _db.close();
+  _db = _staging;
+  _staging = null;
+}
+
+function _closeDB() {
+  _discardLoad();
+  if (_db) _db.close();
+  _db = null;
+}
 let _SQL = null;
 
 function _schemaSql() {
@@ -37,17 +64,22 @@ async function _initFromBytes(dbBytes) {
   // Legacy path — accepts a single monolithic sqlite file.
   // Kept so older deployments (pre-shard data branch) still load.
   const SQL = await _ensureSqlJs();
+  _closeDB();
   _db = dbBytes ? new SQL.Database(dbBytes) : new SQL.Database();
   if (!dbBytes) _db.exec(_schemaSql());
+  const columns = _db.exec("PRAGMA table_info(lectures)")[0]?.values || [];
+  if (dbBytes && !columns.some(c => c[1] === "source_state")) {
+    _db.exec("ALTER TABLE lectures ADD COLUMN source_state TEXT");
+  }
   // Ensure new tables exist when loading a cached DB from an older version
   _db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
 }
 
 async function _initEmpty() {
   const SQL = await _ensureSqlJs();
-  _db = new SQL.Database();
-  _db.exec(_schemaSql());
-  _db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+  _discardLoad();
+  _staging = new SQL.Database();
+  _staging.exec(_schemaSql());
 }
 
 function _exportDB() {
@@ -87,7 +119,7 @@ function _copyRows(src, dst, table) {
   if (!cols.length) return;
   const placeholders = cols.map(function () { return "?"; }).join(",");
   const stmt = dst.prepare(
-    "INSERT OR IGNORE INTO " + table + " (" + cols.join(",") + ") VALUES (" + placeholders + ")"
+    (["meta", "all_courses"].includes(table) ? "INSERT OR IGNORE INTO " : "INSERT INTO ") + table + " (" + cols.join(",") + ") VALUES (" + placeholders + ")"
   );
   for (var k = 0; k < result[0].values.length; k++) {
     var row = result[0].values[k];
@@ -107,7 +139,7 @@ function _copyRows(src, dst, table) {
 }
 
 async function _attachShard(shardBytes) {
-  if (!_db) throw new Error("Database not initialized");
+  if (!_staging) throw new Error("Database not initialized");
   const SQL = await _ensureSqlJs();
   const shard = new SQL.Database(shardBytes);
   // Check which tables exist in the shard — the ``meta`` table is new
@@ -122,19 +154,19 @@ async function _attachShard(shardBytes) {
     }
   } catch (e) { /* old sql.js version — fall through */ }
   try {
-    _copyRows(shard, _db, "courses");
-    _copyRows(shard, _db, "lectures");
-    _copyRows(shard, _db, "ppt_pages");
-    _copyRows(shard, _db, "all_courses");
-    if (shardTables["meta"]) _copyRows(shard, _db, "meta");
+    _copyRows(shard, _staging, "courses");
+    _copyRows(shard, _staging, "lectures");
+    _copyRows(shard, _staging, "ppt_pages");
+    _copyRows(shard, _staging, "all_courses");
+    if (shardTables["meta"]) _copyRows(shard, _staging, "meta");
   } finally {
     shard.close();
   }
 }
 
 function _deriveState(row) {
-  if (row.error_stage) return "failed";
   if (row.summary && row.processed_at) return "ready";
+  if (row.error_stage) return "failed";
   if (row.transcript && !row.summary) return "processing";
   return "waiting";
 }
@@ -152,7 +184,7 @@ function _queryAll(sql, params) {
 function _getCourses() {
   return _queryAll(`
     SELECT c.course_id AS course_id, c.title AS title, c.teacher AS teacher,
-           COUNT(CASE WHEN l.summary IS NOT NULL THEN 1 END) AS summary_count,
+           COUNT(CASE WHEN l.summary != '' AND l.processed_at IS NOT NULL THEN 1 END) AS summary_count,
            COUNT(l.sub_id) AS total_count,
            MAX(l.processed_at) AS last_updated
     FROM courses c
@@ -165,7 +197,7 @@ function _getCourses() {
 function _getLectures(courseId) {
   const rows = _queryAll(`
     SELECT sub_id, sub_title, date, summary, processed_at,
-           error_stage, error_msg, summary_model, transcript
+           error_stage, error_msg, summary_model, source_state, transcript
     FROM lectures WHERE course_id = ? ORDER BY date ASC
   `, [courseId]);
   return rows.map((r) => {
@@ -403,6 +435,9 @@ function _getMeta(key) {
 }
 
 window.ICS.db = {
+  close: _closeDB,
+  finishLoad: _finishLoad,
+  discardLoad: _discardLoad,
   initDB: _initFromBytes,
   initEmpty: _initEmpty,
   attachShard: _attachShard,

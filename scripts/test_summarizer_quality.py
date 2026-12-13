@@ -223,8 +223,8 @@ def test_enumerator_requeues_processed_bad_summary_only():
             {"sub_id": "no_summary", "has_playback": True},
             {"summary": ""},
             processed,
-        ) is False,
-        "processed lecture without a summary should keep the existing skip behavior",
+        ) is True,
+        "processed lecture without a summary must be retried",
     )
     assert_true(
         lecture_needs_processing(

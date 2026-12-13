@@ -95,6 +95,7 @@ jobs:
       # Read-only copy of the database, for the lecture's transcript and PPT text.
       - name: Fetch and decode the database
         env:
+          ICOURSE_DATA_KEY: ${{ secrets.ICOURSE_DATA_KEY }}
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
         run: |

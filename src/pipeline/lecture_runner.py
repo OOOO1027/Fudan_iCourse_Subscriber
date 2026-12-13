@@ -34,6 +34,7 @@ threads pick up refreshed cookies through the shared ``ICourseClient``.
 from __future__ import annotations
 
 import time
+import json
 from typing import TYPE_CHECKING, Optional
 
 from src.ai import bucketer
@@ -101,7 +102,8 @@ class LectureRunner:
                 "    Hidden playback has summary but no transcript; "
                 "running audio diagnostics."
             )
-        if summary_ready and not needs_audio_probe:
+        upgrading = bool(existing and existing.get("source_state") in ("ppt_only", "ocr_partial"))
+        if summary_ready and not needs_audio_probe and not upgrading:
             self._reporter.lecture_skip_v2_done(
                 sub_title, len(existing["summary"])
             )
@@ -109,6 +111,23 @@ class LectureRunner:
             self._db.mark_processed(sub_id)
             self._db.clear_error(sub_id)
             return existing["summary"]
+
+        # Check the audio acquisition result before requesting hundreds of slides.
+        if not (existing and existing.get("transcript")):
+            downloader = self._scheduler.audio_downloader
+            downloader.schedule(self._client, course_id, sub_id)
+            try:
+                handle = downloader.get(sub_id, timeout=120)
+            except TimeoutError:
+                self._db.defer(sub_id, "audio_timeout")
+                return None
+            if handle is None:
+                reason = downloader.reason(sub_id) or "no_url"
+                if reason != "no_url" or not config.ALLOW_NO_VIDEO_FALLBACK:
+                    self._db.defer(sub_id, reason)
+                    self._reporter.info(f"    [Playback] {sub_id}: {reason}; deferred.")
+                    self._schedule_next(next_info)
+                    return None
 
         # ── Phase B — submit PPT pipeline (fetch + dedup, no OCR yet) ──
         # OCR is deferred (defer_ocr=True) so ASR in Phase D gets exclusive
@@ -139,7 +158,7 @@ class LectureRunner:
         # Images were prefetched in Phase C; switch to OCR phase by
         # submitting pending pages to the OCR pool so they run in the
         # background while this lecture's LLM call waits for the API.
-        if next_info:
+        if next_info and self._scheduler.audio_downloader.ready(next_info[1]):
             next_course, next_sub = next_info
             try:
                 self._ppt.prefetch_and_ocr(
@@ -158,8 +177,14 @@ class LectureRunner:
                 "    Empty transcript and PPT OCR, skipping summary."
             )
             self._release_audio(sub_id)
-            self._db.mark_processed(sub_id)
-            self._db.clear_error(sub_id)
+            self._db.defer(sub_id, "empty_material", stage="material")
+            return None
+
+        partial = self._db.has_missing_pages(sub_id)
+        if summary_ready and (partial or not transcript.strip()):
+            # Do not replace a readable note with another partial attempt.
+            self._db.mark_source(sub_id, "ocr_partial" if partial else "ppt_only",
+                                 int(time.time()) + 86400)
             return None
 
         # ── Phase E3 — board pages, only for the courses that ask for them ──
@@ -172,6 +197,10 @@ class LectureRunner:
                 transcript, transcript_segments,
             )
 
+        if existing and board_stage.RECORD_HEADING in (existing.get("summary") or "") and not board_notes:
+            self._db.defer(sub_id, "boards_missing", stage="boards")
+            return None
+
         summary = self._summarize(
             sub_id, course_title, transcript, transcript_segments, kept_pages,
             board_notes,
@@ -183,6 +212,9 @@ class LectureRunner:
         # ── Phase G — persist + clear errors ───────────────────────────
         self._db.mark_processed(sub_id)
         self._db.clear_error(sub_id)
+        state = "ocr_partial" if partial else ("complete" if transcript.strip() else "ppt_only")
+        retry = None if state == "complete" else int(time.time()) + 86400
+        self._db.mark_source(sub_id, state, retry)
 
         # ── Phase H — release audio resources (ffmpeg + file) ──────────
         self._release_audio(sub_id)
@@ -255,11 +287,8 @@ class LectureRunner:
                         sub_id: str) -> tuple[Optional[str], Optional[list]]:
         """Return (transcript, segments) or (None, None) on skip.
 
-        Reuses an existing transcript if present (segments==None — bucketer
-        falls back to flat mode).  Otherwise pulls the prefetched audio
-        handle, runs ``transcribe_tail``, and writes the transcript.  On
-        ``NoAudioStreamError`` returns (None, None) after marking the
-        lecture as a deliberate skip.
+        Reuse timestamped segments when available. Otherwise pull the prefetched audio
+        handle, runs ``transcribe_tail``, and writes the transcript.  With no audio, still drain OCR.
         """
         if existing and existing.get("transcript"):
             self._reporter.info(
@@ -267,7 +296,7 @@ class LectureRunner:
                 f"({len(existing['transcript'])} chars), "
                 f"skipping transcription."
             )
-            return existing["transcript"], None
+            return existing["transcript"], json.loads(existing.get("segments_json") or "null")
 
         # Pull the audio handle.  ``schedule`` is idempotent — usually the
         # previous lecture already kicked it off (Phase C), but for the
@@ -314,19 +343,13 @@ class LectureRunner:
             transcript, segments = self._transcriber.transcribe_tail(
                 handle.path, handle.process, handle.stderr_chunks,
             )
-        except NoAudioStreamError as e:
-            self._reporter.info(f"    [SKIP] Video-only (no audio stream): {e}")
-            self._db.update_error(sub_id, "transcribe", str(e))
-            self._db.mark_processed(sub_id)
-            self._release_audio(sub_id)
+        except NoAudioStreamError:
+            self._reporter.info("    [Audio] No audio stream; checking available slides.")
+            return "", None
+        except IncompleteAudioError:
+            self._db.defer(sub_id, "audio_incomplete", stage="transcribe")
+            self._reporter.info("    [Audio] Incomplete; not caching a partial transcript.")
             return None, None
-        except IncompleteAudioError as e:
-            # tail mode doesn't enforce a 90% check, but if the transcriber
-            # ever raises this we save whatever we got so the next run can
-            # decide whether to retry.
-            self._reporter.info(f"    [WARN] Incomplete audio: {e}")
-            transcript = self._transcriber._last_transcript
-            segments = self._transcriber._last_segments
         except Exception as e:
             self._reporter.info(
                 f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
@@ -335,7 +358,7 @@ class LectureRunner:
             self._release_audio(sub_id)
             raise
 
-        self._db.update_transcript(sub_id, transcript)
+        self._db.update_transcript(sub_id, transcript, segments)
         return transcript, segments
 
     def _summarize(self, sub_id: str, course_title: str, transcript: str,

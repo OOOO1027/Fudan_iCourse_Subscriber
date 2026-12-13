@@ -1,6 +1,8 @@
 """SQLite storage for tracking courses and lectures."""
 
 import os
+import json
+import time
 import sqlite3
 import threading
 from datetime import datetime
@@ -18,11 +20,8 @@ class Database:
 
     Thread safety: ``check_same_thread=False`` lets OCR worker threads share
     one connection.  The plain sqlite3 wrapper is *not* internally
-    thread-safe at the cursor level, so every concurrently-callable method
-    (``update_ppt_page`` / ``update_ppt_page_dhash``) acquires ``self._lock``
-    before touching ``self.conn``.  All other methods are only called from
-    the main thread (between or before/after worker dispatches), so they
-    skip the lock to keep the read path cheap.
+    thread-safe at the cursor level. Serialize write transactions: prefetched
+    OCR for the next lecture can overlap commits for the current summary.
     """
 
     def __init__(self, db_path: str | None = None):
@@ -41,7 +40,7 @@ class Database:
         self._init_tables()
 
     def _init_tables(self):
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.executescript(SCHEMA_SQL)
 
             existing_lectures = {
@@ -68,7 +67,7 @@ class Database:
 
     def write_meta(self, key: str, value: str):
         """Persist a key-value pair (e.g. COURSE_IDS from CI secret)."""
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 (key, value),
@@ -81,7 +80,7 @@ class Database:
         return row["value"] if row else None
 
     def upsert_course(self, course_id: str, title: str, teacher: str):
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """INSERT INTO courses (course_id, title, teacher)
                    VALUES (?, ?, ?)
@@ -106,7 +105,7 @@ class Database:
         """
         now = datetime.now().isoformat()
         keep_ids = {str(r["course_id"]) for r in rows if r.get("course_id")}
-        with self.conn:
+        with self._lock, self.conn:
             if keep_ids:
                 placeholders = ",".join("?" * len(keep_ids))
                 cur = self.conn.execute(
@@ -174,7 +173,7 @@ class Database:
     ) -> bool:
         """Insert a new lecture. Returns True if inserted, False if already exists."""
         try:
-            with self.conn:
+            with self._lock, self.conn:
                 self.conn.execute(
                     """INSERT INTO lectures (sub_id, course_id, sub_title, date)
                        VALUES (?, ?, ?, ?)""",
@@ -213,22 +212,38 @@ class Database:
         rows = self.conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
-    def update_transcript(self, sub_id: str, transcript: str):
-        with self.conn:
+    def update_transcript(self, sub_id: str, transcript: str, segments=None):
+        with self._lock, self.conn:
             self.conn.execute(
-                "UPDATE lectures SET transcript = ? WHERE sub_id = ?",
-                (transcript, sub_id),
+                "UPDATE lectures SET transcript=?, segments_json=? WHERE sub_id=?",
+                (transcript, json.dumps(segments, ensure_ascii=False) if segments else None, sub_id),
             )
 
+    def defer(self, sub_id, reason, *, stage="playback"):
+        """Retry transient errors soon, persistent ones at most daily."""
+        with self._lock, self.conn:
+            self.conn.execute("""
+                UPDATE lectures SET error_stage=?, error_msg=?,
+                  source_state=CASE WHEN source_state IN ('ppt_only', 'ocr_partial')
+                                    THEN source_state ELSE ? END,
+                  retry_at=? + min(86400, 3600 * (1 << min(5, coalesce(error_count,0)))),
+                  error_count=coalesce(error_count,0)+1 WHERE sub_id=?
+            """, (stage, reason, reason, int(time.time()), sub_id))
+
+    def mark_source(self, sub_id, state, retry_at=None):
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE lectures SET source_state=?, retry_at=? WHERE sub_id=?",
+                              (state, retry_at, sub_id))
+
     def mark_processed(self, sub_id: str):
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "UPDATE lectures SET processed_at = ? WHERE sub_id = ?",
                 (datetime.now().isoformat(), sub_id),
             )
 
     def mark_emailed(self, sub_id: str):
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "UPDATE lectures SET emailed_at = ? WHERE sub_id = ?",
                 (datetime.now().isoformat(), sub_id),
@@ -239,26 +254,19 @@ class Database:
         if not sub_ids:
             return
         now = datetime.now().isoformat()
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.executemany(
                 "UPDATE lectures SET emailed_at = ? WHERE sub_id = ?",
                 [(now, sid) for sid in sub_ids],
             )
 
     def update_error(self, sub_id: str, stage: str, error_msg: str):
-        """Record a processing error for a lecture."""
-        with self.conn:
-            self.conn.execute(
-                """UPDATE lectures
-                   SET error_stage = ?, error_msg = ?,
-                       error_count = COALESCE(error_count, 0) + 1
-                   WHERE sub_id = ?""",
-                (stage, error_msg, sub_id),
-            )
+        # Raw FFmpeg / HTTP errors may contain credentials.
+        self.defer(sub_id, stage, stage=stage)
 
     def clear_error(self, sub_id: str):
         """Clear error state after successful processing."""
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """UPDATE lectures
                    SET error_stage = NULL, error_msg = NULL, error_count = 0
@@ -282,7 +290,7 @@ class Database:
             self.conn.execute(
                 """UPDATE ppt_pages
                    SET text = ?, ocr_status = ?, ocr_at = ?
-                   WHERE sub_id = ? AND page_num = ?""",
+                   WHERE sub_id = ? AND page_num = ? AND ocr_status != 'done'""",
                 (text, status, datetime.now().isoformat(), sub_id, page_num),
             )
 
@@ -307,17 +315,21 @@ class Database:
         """Bulk-insert PPT page rows with status='pending'.
 
         items: list of {page_num, created_sec, pptimgurl}.
-        Existing rows are left untouched (INSERT OR IGNORE), so this is safe
-        to call repeatedly across reruns and across concurrent workers.
-        Returns number of newly inserted rows.
+        Retry pending pages with the current URL. A changed slide timestamp
+        invalidates the previous recognition even if page numbers are reused.
         """
         if not items:
             return 0
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.executemany(
-                """INSERT OR IGNORE INTO ppt_pages
+                """INSERT INTO ppt_pages
                        (sub_id, page_num, created_sec, pptimgurl, ocr_status)
-                   VALUES (?, ?, ?, ?, 'pending')""",
+                   VALUES (?, ?, ?, ?, 'pending')
+                   ON CONFLICT(sub_id,page_num) DO UPDATE SET
+                       created_sec=excluded.created_sec, pptimgurl=excluded.pptimgurl,
+                       ocr_status='pending', text=NULL, ocr_at=NULL, dhash=NULL
+                   WHERE ppt_pages.created_sec != excluded.created_sec
+                      OR (ppt_pages.ocr_status='pending' AND ppt_pages.pptimgurl IS NOT excluded.pptimgurl)""",
                 [
                     (sub_id, int(it["page_num"]), int(it["created_sec"]),
                      it.get("pptimgurl"))
@@ -325,6 +337,19 @@ class Database:
                 ],
             )
             return cur.rowcount or 0
+
+    def prepare_ppt_retry(self, sub_id):
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE ppt_pages SET ocr_status='pending' "
+                              "WHERE sub_id=? AND ocr_status='failed'", (sub_id,))
+            return dict(self.conn.execute(
+                "SELECT page_num, created_sec FROM ppt_pages WHERE sub_id=? AND ocr_status != 'pending'",
+                (sub_id,)))
+
+    def has_missing_pages(self, sub_id):
+        return bool(self.conn.execute("SELECT 1 FROM ppt_pages WHERE sub_id=? "
+                                      "AND ocr_status IN ('failed','pending') LIMIT 1",
+                                      (sub_id,)).fetchone())
 
     def get_pending_ppt_pages(self, sub_id: str) -> list[dict]:
         """Pages still awaiting OCR. Workers claim via update_ppt_page."""
@@ -364,7 +389,7 @@ class Database:
 
     def update_summary(self, sub_id: str, summary: str, model: str):
         """Save summary and model name."""
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """UPDATE lectures
                    SET summary = ?, summary_model = ?
@@ -388,6 +413,8 @@ class Database:
                 JOIN courses c ON l.course_id = c.course_id
                 WHERE l.course_id IN ({placeholders})
                   AND l.processed_at IS NOT NULL
+                  AND l.error_stage IS NULL
+                  AND coalesce(l.source_state, 'complete') = 'complete'
                   AND l.transcript IS NOT NULL
                   AND trim(l.transcript) != ''
                   AND (
@@ -402,7 +429,7 @@ class Database:
 
     def reset_emailed(self, sub_id: str):
         """Clear emailed_at so a re-summarized lecture re-sends on next run."""
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "UPDATE lectures SET emailed_at = NULL WHERE sub_id = ?",
                 (sub_id,),
@@ -433,7 +460,7 @@ class Database:
         sub_title format is "2026-03-05第6-8节"; the embedded date is the
         real class date. Returns number of rows corrected.
         """
-        with self.conn:
+        with self._lock, self.conn:
             cur = self.conn.execute(r"""
                 UPDATE lectures
                 SET date = substr(sub_title, 1, 10)

@@ -9,13 +9,13 @@ on:
       - 'tests/test_webvpn_session.py'
       - '.github/workflows/check.yml'
   schedule:
-    # Every two hours, 08:43-22:43 Asia/Shanghai (UTC+8).
+    # Every two hours, 08:51-22:51 Asia/Shanghai (UTC+8).
     # GitHub delivers this event hours late on this fork and has twice stopped
     # delivering it altogether (2026-10-14 and 2026-11-11), both times shortly
     # after this file was edited with the cron line left unchanged. Pushing a
     # different minute brought it back on 2026-10-20, so change the minute
     # whenever this file is edited. watchdog.yml covers the gaps.
-    - cron: "43 0-14/2 * * *"
+    - cron: "51 0-14/2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -59,7 +59,7 @@ jobs:
         if: steps.cache-pip.outputs.cache-hit != 'true'
         run: pip install -r requirements.txt
 
-      - name: Test WebVPN session validation
+      - name: Offline regression checks
         run: python -m unittest discover -s tests -v
 
       - name: Install ffmpeg
@@ -90,104 +90,14 @@ jobs:
           path: ~/.cache/rapidocr
           key: rapidocr-onnx-default-v1
 
-      - name: Fetch database from data branch
-        run: |
-          mkdir -p data
-          # Force-fetch (+refspec) so non-fast-forward updates from
-          # force-pushed data branches are picked up (shallow clone
-          # otherwise refuses to overwrite the stale tracking ref).
-          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data" 2>/dev/null \
-            || { echo "No data branch, starting fresh."; exit 0; }
-          # Use ls-tree (reads tree directly) instead of cat-file
-          # (requires fetched blobs) in case the shallow clone hasn't
-          # fetched every blob object yet.
-          git ls-tree origin/data --name-only data/ | grep -q . \
-            || { echo "No database found on data branch, starting fresh."; exit 0; }
-          # Determine format from tree listing (ls-tree reads tree
-          # objects directly without needing the blobs fetched).
-          files=$(git ls-tree origin/data --name-only data/ | tr '\n' ' ')
-          echo "Data branch files: $files"
-          if echo "$files" | grep -q "icourse-index.enc"; then
-            mkdir -p data/sharded/shards
-            git show origin/data:data/icourse-index.enc > data/sharded/icourse-index.enc
-            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
-            for path in $shard_paths; do
-              base=$(basename "$path")
-              git show "origin/data:$path" > "data/sharded/shards/$base"
-            done
-            echo "Loaded $(ls data/sharded/shards 2>/dev/null | wc -l) shard(s)."
-          elif echo "$files" | grep -q "icourse.db.gz.enc"; then
-            git show origin/data:data/icourse.db.gz.enc > data/icourse.db.gz.enc
-            echo "Loaded legacy compressed database."
-          elif echo "$files" | grep -q "icourse.db.enc"; then
-            git show origin/data:data/icourse.db.enc > data/icourse.db.enc
-            echo "Loaded legacy uncompressed database."
-          else
-            echo "No database found on data branch, starting fresh."
-          fi
-
-      - name: Decode database
-        if: hashFiles('data/sharded/icourse-index.enc', 'data/icourse.db.gz.enc', 'data/icourse.db.enc') != ''
+      - name: Restore verified database
         env:
+          ICOURSE_DATA_KEY: ${{ secrets.ICOURSE_DATA_KEY }}
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-        run: |
-          if [ -f data/sharded/icourse-index.enc ]; then
-            # Sharded format — always v2.
-            python scripts/db_shard.py reassemble data/sharded data/icourse.db
-            echo "Reassembled sharded database."
-            exit 0
-          fi
-
-          # Legacy single-file path (one-time migration on first sharded run).
-          NEW_KEY=$(printf '%s' "ICSv2:${STUID}:${UISPSW}" | sha256sum | cut -d' ' -f1)
-          LEGACY_KEY="${STUID}${UISPSW}${DASHSCOPE_API_KEY}${SMTP_PASSWORD}"
-
-          decrypt_blob() {
-            local in_path="$1"
-            local out_path="$2"
-            if openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
-                 -in "$in_path" -out "$out_path" \
-                 -pass pass:"$NEW_KEY" 2>/dev/null; then
-              echo "v2"
-              return 0
-            fi
-            if openssl enc -aes-256-cbc -d -pbkdf2 \
-                 -in "$in_path" -out "$out_path" \
-                 -pass pass:"$LEGACY_KEY" 2>/dev/null; then
-              echo "legacy"
-              return 0
-            fi
-            return 1
-          }
-
-          if [ -f data/icourse.db.gz.enc ]; then
-            if VER=$(decrypt_blob data/icourse.db.gz.enc data/icourse.db.gz); then
-              gzip -d data/icourse.db.gz
-              echo "Legacy compressed DB decrypted ($VER)."
-            else
-              echo "::warning::Decryption failed (both keys). Starting with fresh database."
-              rm -f data/icourse.db data/icourse.db.gz
-            fi
-          elif [ -f data/icourse.db.enc ]; then
-            if VER=$(decrypt_blob data/icourse.db.enc data/icourse.db); then
-              echo "Legacy uncompressed DB decrypted ($VER)."
-            else
-              echo "::warning::Decryption failed (both keys). Starting with fresh database."
-              rm -f data/icourse.db
-            fi
-          fi
-
-      - name: Record database state
-        id: db-before
-        run: |
-          if [ -f data/icourse.db ]; then
-            echo "hash=$(md5sum data/icourse.db | cut -d' ' -f1)" >> $GITHUB_OUTPUT
-          else
-            echo "hash=none" >> $GITHUB_OUTPUT
-          fi
+        run: python scripts/data_branch.py checkout
 
       # Board pages (src/pipeline/board_stage.py) are off unless the repository
       # variable BOARD_COURSE_IDS names courses. A failed fetch leaves them off
@@ -200,11 +110,13 @@ jobs:
         run: bash scripts/board_branch.sh fetch data/boards
 
       - name: Run
+        id: process
         timeout-minutes: 350
         env:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          ICOURSE_SCAN: full
           COURSE_IDS: ${{ secrets.COURSE_IDS }}
           CRAWL_TERM: ${{ secrets.CRAWL_TERM }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
@@ -233,77 +145,22 @@ jobs:
           path: ${{ runner.temp }}/icourse-auth/session.enc
           key: icourse-session-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Deploy database to data branch
-        if: always()
+      - name: Publish verified database
+        id: publish
+        if: ${{ !cancelled() && steps.process.outputs.persist == 'true' }}
         env:
+          ICOURSE_DATA_KEY: ${{ secrets.ICOURSE_DATA_KEY }}
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
-          COURSE_IDS: ${{ secrets.COURSE_IDS }}
-          # Persisted by the sharder into meta('subscribed_course_ids')
-          # so single_run.yml / reshard.yml (which run with a different
-          # COURSE_IDS) still know the user's real subscription and
-          # don't reclassify everything as cold.
-          SUBSCRIBED_COURSE_IDS: ${{ secrets.COURSE_IDS }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ ! -f data/icourse.db ]; then
-            echo "No database file, skipping."
-            exit 0
-          fi
-
-          AFTER=$(md5sum data/icourse.db | cut -d' ' -f1)
-          if [ "$AFTER" = "${{ steps.db-before.outputs.hash }}" ]; then
-            echo "Database unchanged, skipping commit."
-            exit 0
-          fi
-
-          # Pull the latest remote shards (a concurrent run may have written
-          # new data) and merge our local changes in before re-sharding.
-          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
-          DEPLOY_DB=data/icourse.db
-          if git rev-parse origin/data >/dev/null 2>&1 && \
-             git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
-            rm -rf data/remote_sharded
-            mkdir -p data/remote_sharded/shards
-            git show origin/data:data/icourse-index.enc > data/remote_sharded/icourse-index.enc
-            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
-            for path in $shard_paths; do
-              base=$(basename "$path")
-              git show "origin/data:$path" > "data/remote_sharded/shards/$base"
-            done
-            python scripts/db_shard.py reassemble data/remote_sharded data/remote.db
-            echo "Merging local changes into latest remote..."
-            python scripts/merge_db.py data/icourse.db data/remote.db
-            DEPLOY_DB=data/remote.db
-          fi
-
-          # Re-shard the merged DB and stage to a clean tree for force-push.
-          rm -rf data/sharded_out
-          mkdir -p data/sharded_out
-          python scripts/db_shard.py shard "$DEPLOY_DB" data/sharded_out
-
-          rm -rf /tmp/db_deploy
-          mkdir -p /tmp/db_deploy/data/shards
-          cp data/sharded_out/icourse-index.enc /tmp/db_deploy/data/
-          cp data/sharded_out/shards/*.db.gz.enc /tmp/db_deploy/data/shards/
-          cd /tmp/db_deploy
-
-          git init -q
-          git checkout -q -b data
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/
-          git commit -q -m "chore: update encrypted database (sharded v2)"
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
-          git push --force origin data
+          SUBSCRIBED_COURSE_IDS: ${{ secrets.COURSE_IDS }}
+        run: python scripts/data_branch.py publish
 
       # After the database, so a problem here cannot hold it back. The summaries
       # already carry the board text; this keeps the page images.
       - name: Deploy board pages to boards branch
-        if: always() && vars.BOARD_COURSE_IDS != ''
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' && vars.BOARD_COURSE_IDS != '' }}
         env:
           BOARD_REMOTE: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
         run: bash scripts/board_branch.sh push data/boards

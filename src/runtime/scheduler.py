@@ -52,7 +52,7 @@ class PrefetchCache:
         # sub_id -> {"items": list[dict]|None, "futures": dict[int, Future]}
         self._cache: dict[str, dict] = {}
 
-    def schedule(self, client, course_id: str, sub_id: str):
+    def schedule(self, client, course_id: str, sub_id: str, completed=None):
         sub_id = str(sub_id)
         with self._lock:
             if sub_id in self._cache:
@@ -64,7 +64,8 @@ class PrefetchCache:
         except Exception as e:
             if self._reporter:
                 self._reporter.ppt_list_failed(type(e).__name__, str(e))
-            ppt_items = []
+            self.discard(sub_id)
+            raise RuntimeError("PPT list unavailable") from None
         for idx, item in enumerate(ppt_items, start=1):
             item["page_num"] = idx
 
@@ -73,6 +74,8 @@ class PrefetchCache:
 
         futures: dict[int, Future] = {}
         for item in ppt_items:
+            if completed and completed.get(item["page_num"]) == item.get("created_sec"):
+                continue
             futures[item["page_num"]] = self._image_pool.submit(
                 self._download_one, client, item, sub_id,
             )
@@ -152,6 +155,9 @@ class AudioDownloader:
         self._dir = audio_dir
         self.max_concurrent = max_concurrent or config.VIDEO_DOWNLOAD_CONCURRENCY
         self._sem = threading.BoundedSemaphore(self.max_concurrent)
+        self._closed = False
+        self._pending = {}
+        self._issues = {}
         self._active: dict[str, AudioHandle | None] = {}  # None = pending spawn
         self._lock = threading.Lock()
         self._reporter = reporter
@@ -171,31 +177,38 @@ class AudioDownloader:
         """
         sub_id = str(sub_id)
         with self._lock:
-            if sub_id in self._active:
+            if self._closed or sub_id in self._active or sub_id in self._issues:
                 return
-            self._active[sub_id] = None  # PENDING
+            self._active[sub_id] = None
+            worker = threading.Thread(
+                target=self._spawn_when_ready, args=(client, course_id, sub_id),
+                name=f"audio-spawn-{sub_id}", daemon=True,
+            )
+            self._pending[sub_id] = worker
+            worker.start()
 
-        threading.Thread(
-            target=self._spawn_when_ready,
-            args=(client, course_id, sub_id),
-            name=f"audio-spawn-{sub_id}",
-            daemon=True,
-        ).start()
+    def reason(self, sub_id):
+        with self._lock:
+            return self._issues.get(str(sub_id))
+
+    def ready(self, sub_id):
+        with self._lock:
+            return self._active.get(str(sub_id)) is not None
 
     def _spawn_when_ready(self, client, course_id: str, sub_id: str):
+        worker = threading.current_thread()
         try:
             self._sem.acquire()
             try:
+                with self._lock:
+                    if self._closed or self._pending.get(sub_id) is not worker:
+                        self._sem.release()
+                        return
                 url = client.get_video_url(course_id, sub_id)
                 if not url:
-                    with self._lock:
-                        self._active.pop(sub_id, None)
-                    self._sem.release()
-                    return
+                    raise icourse.PlaybackError("no_url")
                 vpn_url, headers = client.get_stream_params(url)
                 path = os.path.join(self._dir, f"{sub_id}.raw")
-                if os.path.exists(path):
-                    os.remove(path)
 
                 cmd = [
                     "ffmpeg", "-y",
@@ -210,10 +223,15 @@ class AudioDownloader:
                     "-f", "f32le",
                     path,
                 ]
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
+                with self._lock:
+                    if self._closed or self._pending.get(sub_id) is not worker:
+                        self._sem.release()
+                        return
+                    if os.path.exists(path):
+                        os.remove(path)
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    )
 
                 # Drain stderr so the pipe never deadlocks.  Keep last few KB
                 # for diagnostics if ffmpeg dies.
@@ -225,7 +243,7 @@ class AudioDownloader:
                             stderr_chunks.append(chunk)
                             if len(stderr_chunks) > 2048:
                                 # keep only the tail to bound memory
-                                del stderr_chunks[: -1024]
+                                del stderr_chunks[64:-1024]  # keep duration header
                     except Exception:
                         pass
 
@@ -240,6 +258,12 @@ class AudioDownloader:
                 )
 
                 with self._lock:
+                    if self._pending.get(sub_id) is not worker or self._closed:
+                        proc.kill()
+                        proc.wait()
+                        self._sem.release()
+                        return
+                    self._pending.pop(sub_id)
                     self._active[sub_id] = handle
 
                 if self._reporter:
@@ -253,13 +277,17 @@ class AudioDownloader:
                     name=f"audio-monitor-{sub_id}", daemon=True,
                 ).start()
             except Exception:
-                with self._lock:
-                    self._active.pop(sub_id, None)
                 self._sem.release()
                 raise
-        except Exception as e:
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, icourse.PlaybackError) else "audio_start"
+            with self._lock:
+                if self._pending.get(sub_id) is worker:
+                    self._pending.pop(sub_id)
+                    self._issues[sub_id] = reason
+                    self._active.pop(sub_id, None)
             if self._reporter:
-                self._reporter.audio_prefetch_failed(sub_id, e)
+                self._reporter.audio_prefetch_failed(sub_id, RuntimeError(reason))
 
     def _monitor(self, handle: AudioHandle):
         handle.process.wait()
@@ -296,6 +324,8 @@ class AudioDownloader:
         """
         sub_id = str(sub_id)
         with self._lock:
+            self._pending.pop(sub_id, None)
+            self._issues.pop(sub_id, None)
             handle = self._active.pop(sub_id, None)
         if handle is None:
             return
@@ -317,9 +347,13 @@ class AudioDownloader:
     def shutdown(self) -> None:
         """Kill every in-flight ffmpeg and wipe the scratch directory."""
         with self._lock:
+            self._closed = True
+            workers = list(self._pending.values())
             sub_ids = list(self._active.keys())
         for sub_id in sub_ids:
             self.release(sub_id)
+        for worker in workers:
+            worker.join(timeout=1)
 
 
 # ── Scheduler — single façade ──────────────────────────────────────────────
@@ -371,8 +405,7 @@ class Scheduler:
         )
 
     def prefetch_lecture(self, client, course_id: str, sub_id: str) -> None:
-        """Schedule image + audio prefetch for a future lecture."""
-        self.image_cache.schedule(client, course_id, sub_id)
+        """Defer image downloads until playback is available."""
         self.audio_downloader.schedule(client, course_id, sub_id)
 
     def submit_ocr(self, fn: Callable, *args, **kwargs) -> Future:

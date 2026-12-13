@@ -516,6 +516,10 @@ class BoardStage:
                     return
                 sub_id = str(lecture["sub_id"])
                 row = db.get_lecture(sub_id)
+                if lecture.get("has_playback") is False:
+                    continue
+                if row and (row.get("error_stage") or row.get("source_state") in ("ppt_only", "ocr_partial")):
+                    continue
                 if not has_usable_summary(row) or not (row.get("transcript") or "").strip():
                     continue
                 entry = self._usable(sub_id)
@@ -548,7 +552,8 @@ class BoardStage:
                     redone += 1
                 else:
                     handled += 1
-                notes = self.notes_for(client, course_id, sub_id, detail["title"], row["transcript"])
+                segments = json.loads(row.get("segments_json") or "null")
+                notes = self.notes_for(client, course_id, sub_id, detail["title"], row["transcript"], segments)
                 if notes is None:
                     continue
                 if notes:
@@ -563,7 +568,7 @@ class BoardStage:
                         if original is None:
                             self.log(f"    [Boards] {sub_id}: the first summary could not be read back.")
                             continue
-                    prompt, _ = bucketer.assemble(row["transcript"], None, db.get_done_ppt_pages(sub_id))
+                    prompt, _ = bucketer.assemble(row["transcript"], segments, db.get_done_ppt_pages(sub_id))
                     prompt = prompt_with_boards(prompt, notes, original)
                     for attempt in (1, 2):
                         summary, model = summarizer.summarize(detail["title"], prompt)

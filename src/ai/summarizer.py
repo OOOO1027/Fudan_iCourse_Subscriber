@@ -89,6 +89,7 @@ class Summarizer:
     """
 
     def __init__(self):
+        self.stats = {}
         self.providers = config.resolve_model_providers()
         if not self.providers:
             raise ValueError(
@@ -200,13 +201,17 @@ class Summarizer:
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": f"以下是课程《{title}》的录音文本，根据长度，你应该输出的字符数大约为{len(content)/7}字，请开始总结：\n\n{content}",
+                    "content": f"以下是课程《{title}》的课程材料，以实际材料和来源限制为准。根据长度，你应该输出的字符数大约为{len(content)/7}字，请开始总结：\n\n{content}",
                 },
             ],
             # temperature=0.3,
             timeout=300,
         )
-        result = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        reason = getattr(choice, "finish_reason", None)
+        if reason not in (None, "stop"):
+            raise InvalidSummaryError(f"model did not finish normally ({reason})")
+        result = choice.message.content or ""
         elapsed = time.time() - t0
         # Token usage helps explain run cost — every provider's billing is
         # token-based, and rate-limit decisions key off prompt size much
@@ -296,9 +301,15 @@ class Summarizer:
                     model_id = f"{provider['name']}/{model}"
                     attempts = 3
                     for attempt in range(1, attempts + 1):
+                        stats = vars(self).setdefault("stats", {}).setdefault(
+                            model_id, dict(attempts=0, accepted=0, input_chars=0, output_chars=0))
+                        stats["attempts"] += 1
+                        stats["input_chars"] += len(content)
                         try:
                             result = self._call_llm(client, model, title, content)
                             self._validate_summary_text(result)
+                            stats["accepted"] += 1
+                            stats["output_chars"] += len(result)
                             self._last_success_ts = time.monotonic()
                             return (result, model_id)
                         except Exception as e:

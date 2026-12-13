@@ -6,7 +6,7 @@
   <title>iCourse Subscriber</title>
 
   <!-- Tailwind CSS -->
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
 
   <!-- KaTeX CSS -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css">
@@ -185,7 +185,7 @@
   <!-- ─── SETUP WIZARD ─── -->
   <div x-show="view === 'setup'" class="max-w-md mx-auto p-6 mt-8">
     <h2 class="text-xl font-bold text-gray-800 mb-1">iCourse Subscriber</h2>
-    <p class="text-sm text-gray-500 mb-6">Enter your credentials to connect to your encrypted database.</p>
+    <p class="text-sm text-gray-500 mb-6">本次解锁仅在当前页面有效。查看笔记无需填写 GitHub PAT。</p>
 
     <div class="space-y-4">
       <!-- Repo info -->
@@ -230,6 +230,11 @@
       <details class="text-sm">
         <summary class="text-gray-400 cursor-pointer">Advanced</summary>
         <div class="mt-2">
+          <div class="mb-3">
+            <label class="block text-xs text-gray-500 mb-1">独立数据密钥（仅已迁移的课程库）</label>
+            <input x-model="setup.dataKey" type="password" autocomplete="off"
+                   class="w-full border rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-300 focus:outline-none">
+          </div>
           <div>
             <label class="block text-xs text-gray-500 mb-1">Data Branch</label>
             <input x-model="dataBranch" type="text"
@@ -308,10 +313,10 @@
                     'badge-waiting': lec.state === 'waiting',
                     'badge-failed': lec.state === 'failed'
                   }"
-                  x-text="lec.state === 'ready' ? 'Ready' :
+                  x-text="lec.state === 'ready' ? (lec.source_state === 'ppt_only' ? '仅 PPT' : lec.source_state === 'ocr_partial' ? '待补 PPT' : 'Ready') :
                           lec.state === 'processing' ? 'Summarizing…' :
-                          lec.state === 'waiting' ? 'Waiting' :
-                          'Failed: ' + (lec.error_stage || 'unknown')"></span>
+                          lec.state === 'waiting' ? '等待素材' :
+                          ({no_url:'暂无播放地址', not_open:'尚未开放', restricted:'访问受限', api_error:'接口异常', audio_start:'音频启动失败', audio_timeout:'音频超时', audio_incomplete:'录音不完整', empty_material:'等待素材', boards_missing:'待补板书', summarize:'总结重试中', transcribe:'转写重试中'}[lec.source_state] || '待重试')"></span>
           </div>
           <!-- Preview snippet for ready lectures -->
           <p x-show="lec.state === 'ready' && lec.summary"
@@ -521,9 +526,11 @@
           </div>
           <h4 class="font-medium text-gray-800 text-sm mt-0.5" x-text="r.sub_title || 'Untitled'"></h4>
            <p class="text-xs text-gray-400 mt-1 line-clamp-2"
-             x-html="highlight(r.hit_field === 'transcript' ? r.transcript
+             ><template x-for="(part, i) in highlight(r.hit_field === 'transcript' ? r.transcript
                     : r.hit_field === 'ocr' ? r.ppt_text
-                    : r.summary, searchQuery)"></p>
+                    : r.summary, searchQuery)" :key="i">
+               <span :class="part.match && 'bg-yellow-200 text-gray-900'" x-text="part.text"></span>
+             </template></p>
         </button>
       </template>
     </div>
@@ -757,6 +764,7 @@
         {key: 'token', label: 'GitHub PAT'},
         {key: 'stuid', label: 'STUID'},
         {key: 'uispsw', label: 'UISPSW'},
+        {key: 'dataKey', label: '独立数据密钥（仅已迁移的课程库）'},
       ]" :key="field.key">
         <div>
           <label class="block text-xs text-gray-500 mb-1" x-text="field.label"></label>
@@ -798,7 +806,7 @@
     <div class="mt-8 pt-6 border-t border-gray-200">
       <button @click="clearAllData()"
               class="w-full text-sm text-red-500 hover:text-red-700 py-2">
-        Clear all credentials
+        清除登录和缓存
       </button>
     </div>
   </div>
@@ -932,9 +940,9 @@
 <!-- sql.js (provides window.initSqlJs) -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.12.0/sql-wasm.js"></script>
 <!-- marked.js (provides window.marked) -->
-<script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js"></script>
 <!-- DOMPurify (provides window.DOMPurify) -->
-<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.3.1/dist/purify.min.js"></script>
 <!-- KaTeX + auto-render -->
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js"></script>
@@ -944,14 +952,14 @@
 <script src="https://cdn.jsdelivr.net/npm/libsodium@0.7.15/dist/modules/libsodium.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/libsodium-wrappers@0.7.15/dist/modules/libsodium-wrappers.min.js"></script>
 <!-- App scripts (defer, in order, before Alpine) -->
-<script defer src="js/crypto.js?v=summary-pager-20260614-3"></script>
-<script defer src="js/github.js?v=public-data-2"></script>
-<script defer src="js/schema.js?v=summary-pager-20260614-3"></script>
-<script defer src="js/db.js?v=summary-pager-20260614-3"></script>
-<script defer src="js/render.js?v=render-math-20261209-2"></script>
-<script defer src="js/app.js?v=public-data-1"></script>
+<script defer src="js/crypto.js?v=integrity-20261212"></script>
+<script defer src="js/github.js?v=integrity-20261212"></script>
+<script defer src="js/schema.js?v=integrity-20261212"></script>
+<script defer src="js/db.js?v=integrity-20261212"></script>
+<script defer src="js/render.js?v=integrity-20261212"></script>
+<script defer src="js/app.js?v=integrity-20261212"></script>
 <!-- Alpine.js LAST — auto-starts after all defer scripts -->
-<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
 
 </body>
 </html>
