@@ -65,6 +65,36 @@ class ProviderOrderTests(unittest.TestCase):
 
 
 class SummarizerRetryTests(unittest.TestCase):
+    def test_402_skips_only_that_provider_until_next_run(self):
+        providers = [{"name": name, "models": models, "api_key": "test", "base_url": "test"}
+                     for name, models in (("gemini", ["a", "b"]), ("deepseek", ["c", "d"]))]
+        payment = RuntimeError("Insufficient balance")
+        payment.status_code = 402
+        attempts = []
+
+        def unavailable(client, model, title, content):
+            attempts.append(model)
+            if model in ("a", "b"):
+                raise RuntimeError("503 overloaded")
+            raise payment
+
+        with patch.object(config, "resolve_model_providers", return_value=providers), \
+                patch.object(summarizer_mod, "OpenAI"), \
+                patch.object(summarizer_mod.time, "sleep"), \
+                patch.object(config, "SUMMARIZE_MAX_PASSES", 2):
+            s = Summarizer()
+            s._call_llm = unavailable
+            for _ in range(2):
+                with self.assertRaisesRegex(summarizer_mod.SummaryProvidersExhausted, "402"):
+                    s.summarize("course", "material")
+            self.assertEqual(attempts, ["a", "b", "a", "b", "c", "a", "b", "a", "b"])
+            recovered = Summarizer()
+            with patch.object(recovered, "_call_llm", side_effect=[
+                RuntimeError("503"), RuntimeError("503"), RuntimeError("503"),
+                RuntimeError("503"), GOOD_SUMMARY
+            ]):
+                self.assertEqual(recovered.summarize("course", "material")[1], "deepseek/c")
+
     def test_clients_disable_sdk_implicit_retries(self):
         created = []
 

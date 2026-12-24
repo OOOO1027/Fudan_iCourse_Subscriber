@@ -386,28 +386,60 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
     return complete
 
 
+def _model_alerts(db, cid, pending, now):
+    """Alert once per unresolved lecture per day, independently of retry timing."""
+    key = f"model_alerts:{cid}"
+    previous = json.loads(db.read_meta(key) or "{}")
+    active = {}
+    alerts = []
+    for sid in pending:
+        last = previous.get(sid)
+        if last is None or not 0 <= now - last < 86400:
+            alerts.append(sid)
+            last = now
+        active[sid] = last
+    # Drop resolved incidents so a later regression gets a fresh alert.
+    if active != previous:
+        db.write_meta(key, json.dumps(active, sort_keys=True))
+    return alerts
+
+
 def _report_coverage(db, audit, queued, completed, model_stats=None):
     """Account for every advertised replay, including those currently cooling down."""
     missing = set(config.COURSE_IDS) - set(audit)
     lines = [f"Scanned {len(audit)}/{len(set(config.COURSE_IDS))} courses; "
              f"queued {queued}; summarized {completed}."]
     failed = bool(missing)
+    full_scan = os.getenv("ICOURSE_SCAN") == "full"
+    now = int(time.time())
     block_alerts = []
     for cid, ids in audit.items():
         states = Counter()
+        model_pending = []
         for sid in ids:
             row = db.get_lecture(sid) or {}
             if row.get("error_stage"):
-                states[row.get("source_state") or "failed"] += 1
+                state = row.get("source_state") or "failed"
             elif row.get("summary") and row.get("processed_at"):
-                states[row.get("source_state") or "complete"] += 1
+                state = row.get("source_state") or "complete"
             else:
-                states["pending"] += 1
+                state = "pending"
+            states[state] += 1
+            if full_scan and row.get("error_stage") == "model" and state == "summarize":
+                model_pending.append(str(sid))
+            elif state not in ("complete", "ppt_only", "not_open", "no_url",
+                               "ocr_partial", "empty_material"):
+                failed = True
         if states["complete"] != len(ids):
             print(f"::warning::Course {cid} has outstanding material: {dict(states)}")
-        failed |= any(key not in ("complete", "ppt_only", "not_open", "no_url",
-                                  "ocr_partial", "empty_material") for key in states)
-        if os.getenv("ICOURSE_SCAN") == "full":
+        if full_scan:
+            alerts = _model_alerts(db, cid, model_pending, now)
+            if model_pending:
+                lines.append(f"Course {cid}: partial; pending model retry: "
+                             f"{', '.join(model_pending)}. Automatic retries continue.")
+            if alerts:
+                failed = True
+                lines.append(f"Summary alert (new or still pending after 24h): {', '.join(alerts)}")
             key = "blocked:" + str(cid)
             if len(ids) >= 2 and states["no_url"] == len(ids):
                 signature = ",".join(sorted(ids))
@@ -425,7 +457,7 @@ def _report_coverage(db, audit, queued, completed, model_stats=None):
         lines.append(f"New whole-course playback block: {len(block_alerts)} course(s); daily retries continue.")
     if missing:
         lines.append(f"Failed course scans: {len(missing)}")
-    if audit and not missing and os.getenv("ICOURSE_SCAN") == "full":
+    if audit and not missing and full_scan:
         db.write_meta("last_full_scan", datetime.datetime.now(datetime.timezone.utc).isoformat())
     print("\n".join(lines), flush=True)
     if os.getenv("GITHUB_STEP_SUMMARY"):

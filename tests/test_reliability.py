@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import main
-from src.ai.summarizer import InvalidSummaryError, Summarizer
+from src.ai.summarizer import InvalidSummaryError, Summarizer, SummaryProvidersExhausted
 from src.ai.transcriber import Transcriber, IncompleteAudioError, NoAudioStreamError
 from src.api.icourse import PlaybackError, check_playback_response
 from src.data.database import Database
@@ -78,6 +78,79 @@ class Reliability(TestCase):
         audit = {"1": ["100", "101"]}
         self.assertTrue(main._report_coverage(self.db, audit, 2, 0))
         self.assertFalse(main._report_coverage(self.db, audit, 0, 0))
+
+    def test_model_alert_survives_checkpoint_and_retries_without_new_asr(self):
+        path = str(Path(self.tmp) / "retry.db")
+        summary = Path(self.tmp) / "report"
+        self.enterContext(patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}))
+        self.enterContext(patch.multiple(main.config, DB_PATH=path, BOARD_COURSE_IDS=[],
+                                         SMTP_EMAIL="", SKIP_CATALOG_CRAWL=True))
+        self.client.get_course_detail.return_value = dict(
+            title="demo", teacher="teacher", lectures=[self.lec])
+        self.scheduler.image_cache.wait.return_value = ([], {})
+        speech, models = Mock(), Mock()
+        speech.transcribe_tail.return_value = ("lecture", [])
+        models.summarize.side_effect = [
+            SummaryProvidersExhausted("503, 402"), SummaryProvidersExhausted("503"),
+            ("recovered summary", "model"),
+        ]
+        with patch.multiple(main, login_with_retry=Mock(), Reporter=Mock(return_value=self.report),
+                            ICourseClient=Mock(return_value=self.client),
+                            Scheduler=Mock(return_value=self.scheduler),
+                            Transcriber=Mock(return_value=speech), Summarizer=Mock(return_value=models)), \
+                patch.object(main.BoardStage, "from_env", return_value=None), \
+                patch("time.time", return_value=100000) as clock:
+            with self.assertRaises(SystemExit):
+                main.run()
+            main.run()  # Not due; the previous failure must not turn this run red.
+            self.assertEqual(models.summarize.call_count, 1)
+            clock.return_value += 3600
+            main.run()  # Due, but the same incident is already reported.
+            self.assertEqual(models.summarize.call_count, 2)
+            clock.return_value += 7200
+            main.run()
+        speech.transcribe_tail.assert_called_once()
+        self.assertEqual(summary.read_text().count("Summary alert"), 1)
+        self.assertEqual(summary.read_text().count("pending model retry"), 3)
+        db = Database(path)
+        self.addCleanup(db.conn.close)
+        self.assertEqual(db.get_lecture("100")["summary"], "recovered summary")
+        self.assertEqual(db.get_lecture("100")["source_state"], "complete")
+        self.assertIsNone(db.get_lecture("100")["retry_at"])
+        db.defer("100", "summarize", stage="model")
+        self.assertTrue(main._report_coverage(db, {"1": ["100"]}, 1, 0))
+
+    def test_model_alerts_are_per_lecture_and_do_not_mute_other_failures(self):
+        self.db.insert_lecture("101", "1", "test", "2026-01-02")
+        audit = {"1": ["100", "101"]}
+        self.db.defer("101", "not_open")
+        self.db.defer("100", "summarize", stage="model")
+        with patch("time.time", return_value=100000) as clock:
+            self.assertTrue(main._report_coverage(self.db, audit, 1, 0))
+            self.assertFalse(main._report_coverage(self.db, audit, 0, 0))
+            with patch.dict(os.environ, {"ICOURSE_SCAN": ""}):
+                self.assertTrue(main._report_coverage(self.db, audit, 0, 0))
+            clock.return_value += 86400
+            self.assertTrue(main._report_coverage(self.db, audit, 0, 0))
+            self.assertFalse(main._report_coverage(self.db, audit, 0, 0))
+            self.db.defer("101", "summarize", stage="model")
+            self.assertTrue(main._report_coverage(self.db, audit, 1, 0))
+            self.assertFalse(main._report_coverage(self.db, audit, 0, 0))
+            self.db.update_error("100", "summarize", "database error")
+            self.assertTrue(main._report_coverage(self.db, audit, 1, 0))
+            self.assertTrue(main._report_coverage(self.db, {}, 0, 0))
+
+    def test_waiting_for_video_does_not_exhaust_model_retry_budget(self):
+        with patch("time.time", return_value=100000) as clock:
+            for _ in range(6):
+                self.db.defer("100", "not_open")
+                delay = self.row()["retry_at"] - clock.return_value
+                clock.return_value += delay
+            self.assertEqual(delay, 86400)
+            for hours in (1, 2, 4, 4):
+                self.db.defer("100", "summarize", stage="model")
+                self.assertEqual(self.row()["retry_at"], clock.return_value + hours * 3600)
+                clock.return_value += hours * 3600
 
     def test_restricted_and_not_open_are_not_empty(self):
         for code, reason in ((403, "restricted"), (7001, "not_open"), (500, "api_error")):

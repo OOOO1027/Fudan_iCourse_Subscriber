@@ -79,6 +79,10 @@ class InvalidSummaryError(ValueError):
     """Raised when a model response is structurally unusable as a summary."""
 
 
+class SummaryProvidersExhausted(RuntimeError):
+    """All configured providers failed to return a usable summary."""
+
+
 class Summarizer:
     """Course lecture summarizer with multi-provider fallback.
 
@@ -283,7 +287,11 @@ class Summarizer:
             0, int(getattr(config, "SUMMARIZE_MAX_PASSES", 0) or 0)
         )
         errors = []
+        out_of_credit = vars(self).setdefault("_out_of_credit", set())
         for provider in self.providers:
+            if provider["name"] in out_of_credit:
+                errors.append(f"{provider['name']}: HTTP 402 earlier in this run")
+                continue
             client = self._clients[provider["name"]]
             is_gemini_pool = (
                 provider["name"] == "gemini" and len(provider["models"]) > 1
@@ -298,6 +306,8 @@ class Summarizer:
             for pass_num in range(1, max_passes + 1):
                 overloaded_models: list[str] = []
                 for model in models_to_try:
+                    if provider["name"] in out_of_credit:
+                        break
                     model_id = f"{provider['name']}/{model}"
                     attempts = 3
                     for attempt in range(1, attempts + 1):
@@ -313,6 +323,15 @@ class Summarizer:
                             self._last_success_ts = time.monotonic()
                             return (result, model_id)
                         except Exception as e:
+                            # A payment failure applies to this account, not just
+                            # the current model. Recheck on the next workflow run.
+                            if getattr(e, "status_code", None) == 402:
+                                out_of_credit.add(provider["name"])
+                                overloaded_models.clear()
+                                print(f"[Summarizer] {model_id}: HTTP 402; "
+                                      "skipping provider for the rest of this run")
+                                errors.append(f"{model_id}: HTTP 402 (payment required)")
+                                break
                             print(f"[Summarizer] {model_id} attempt "
                                   f"{attempt}/{attempts} failed: "
                                   f"{type(e).__name__}: {e}")
@@ -357,6 +376,6 @@ class Summarizer:
                 else:
                     break
 
-        raise RuntimeError(
+        raise SummaryProvidersExhausted(
             "All LLM models failed:\n" + "\n".join(errors)
         )

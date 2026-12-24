@@ -38,6 +38,7 @@ import json
 from typing import TYPE_CHECKING, Optional
 
 from src.ai import bucketer
+from src.ai.summarizer import SummaryProvidersExhausted
 from src.pipeline import board_stage
 from src.pipeline.lecture_selection import (
     PPT_ONLY_SUMMARY_MARKER,
@@ -396,7 +397,10 @@ class LectureRunner:
             self._reporter.info(
                 f"    [FAIL] Summarization error: {type(e).__name__}: {e}"
             )
-            self._db.update_error(sub_id, "summarize", str(e))
+            if isinstance(e, SummaryProvidersExhausted):
+                self._db.defer(sub_id, "summarize", stage="model")
+            else:
+                self._db.update_error(sub_id, "summarize", str(e))
             raise
 
     def _release_audio(self, sub_id: str):

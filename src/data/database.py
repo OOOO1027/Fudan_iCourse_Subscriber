@@ -220,15 +220,20 @@ class Database:
             )
 
     def defer(self, sub_id, reason, *, stage="playback"):
-        """Retry transient errors soon, persistent ones at most daily."""
+        """Back off per stage. Waiting for a replay must not delay its first model retry."""
+        max_delay = 4 * 3600 if stage == "model" else 86400
         with self._lock, self.conn:
             self.conn.execute("""
-                UPDATE lectures SET error_stage=?, error_msg=?,
+                UPDATE lectures SET error_stage=:stage, error_msg=:reason,
                   source_state=CASE WHEN source_state IN ('ppt_only', 'ocr_partial')
-                                    THEN source_state ELSE ? END,
-                  retry_at=? + min(86400, 3600 * (1 << min(5, coalesce(error_count,0)))),
-                  error_count=coalesce(error_count,0)+1 WHERE sub_id=?
-            """, (stage, reason, reason, int(time.time()), sub_id))
+                                    THEN source_state ELSE :reason END,
+                  retry_at=:now + CASE WHEN error_stage=:stage
+                      THEN min(:cap, 3600 * (1 << min(5, coalesce(error_count,0))))
+                      ELSE 3600 END,
+                  error_count=CASE WHEN error_stage=:stage
+                      THEN coalesce(error_count,0)+1 ELSE 1 END
+                WHERE sub_id=:sid
+            """, dict(stage=stage, reason=reason, now=int(time.time()), cap=max_delay, sid=sub_id))
 
     def mark_source(self, sub_id, state, retry_at=None):
         with self._lock, self.conn:
